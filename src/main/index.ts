@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, session, shell } from 'electron';
+import { execFile } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import { LegalDatabase, SecretEncryptor } from './db/database';
@@ -900,9 +901,35 @@ function registerIpcHandlers(): void {
       }
     ) => {
       const currentState = buildBootstrapState();
-      const target = currentState.agentOnboarding.agentInstances.find(
+      let target = currentState.agentOnboarding.agentInstances.find(
         (inst) => inst.instanceId === payload.instanceId
       );
+      if (!target) {
+        const matchingProv = currentState.providers.find(
+          (p) => p.id === payload.instanceId
+        );
+        if (matchingProv) {
+          const baseId =
+            matchingProv.driverKind === 'claude-agent-cli'
+              ? 'claude-cli'
+              : matchingProv.driverKind === 'antigravity-acp'
+                ? 'agy-acp'
+                : 'codex-cli';
+          const baseTarget = currentState.agentOnboarding.agentInstances.find(
+            (inst) => inst.instanceId === baseId
+          );
+          if (baseTarget) {
+            target = {
+              ...baseTarget,
+              instanceId: matchingProv.id,
+              displayName: matchingProv.name,
+              homePath: matchingProv.homePath || baseTarget.homePath,
+              shadowHomePath:
+                matchingProv.shadowHomePath || baseTarget.shadowHomePath,
+            };
+          }
+        }
+      }
       if (!target) {
         throw new Error(`Agent instance ${payload.instanceId} not found.`);
       }
@@ -925,6 +952,17 @@ function registerIpcHandlers(): void {
     async (_event, payload: { sessionId: string }) => {
       CliAgentDriverManager.stopSetupTerminalSession(payload.sessionId);
       return buildBootstrapState();
+    }
+  );
+
+  ipcMain.handle(
+    'legal:send-agent-setup-input',
+    async (_event, payload: { sessionId: string; input: string }) => {
+      const sent = CliAgentDriverManager.sendSetupTerminalInput(
+        payload.sessionId,
+        payload.input
+      );
+      return { sent };
     }
   );
 
@@ -990,9 +1028,22 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'legal:open-external-url',
-    async (_event, payload: { url: string }) => {
-      if (/^https?:\/\//i.test(payload.url)) {
-        await shell.openExternal(payload.url);
+    async (_event, payload: { url: string } | string) => {
+      const rawUrl = typeof payload === 'string' ? payload : payload?.url;
+      const cleanUrl = CliAgentDriverManager.normalizeDetectedAuthUrl(
+        rawUrl || ''
+      );
+      if (!/^https?:\/\//i.test(cleanUrl)) {
+        return;
+      }
+      try {
+        await shell.openExternal(cleanUrl, { activate: true });
+      } catch {
+        if (process.platform === 'darwin') {
+          await new Promise<void>((resolve) => {
+            execFile('/usr/bin/open', [cleanUrl], () => resolve());
+          });
+        }
       }
     }
   );
@@ -1214,6 +1265,10 @@ app.whenReady().then(async () => {
       await createWindow();
     }
   });
+});
+
+app.on('before-quit', () => {
+  CliAgentDriverManager.stopAllSetupTerminalSessions();
 });
 
 app.on('window-all-closed', () => {

@@ -167,6 +167,10 @@ export interface LexHarnessBridge {
     customCommand?: string;
   }): Promise<{ sessionId: string }>;
   stopAgentSetupCommand(payload: { sessionId: string }): Promise<AppBootstrapState>;
+  sendAgentSetupInput(payload: {
+    sessionId: string;
+    input: string;
+  }): Promise<{ sent: boolean }>;
   saveCourtListenerToken(payload: { token: string }): Promise<AppBootstrapState>;
   installCourtListenerOnDefaultAgent(payload?: {
     driver?: 'codex' | 'claudeAgent' | 'antigravity' | 'all';
@@ -295,6 +299,8 @@ const bridge: LexHarnessBridge = {
     ipcRenderer.invoke('legal:start-agent-setup-command', payload),
   stopAgentSetupCommand: (payload) =>
     ipcRenderer.invoke('legal:stop-agent-setup-command', payload),
+  sendAgentSetupInput: (payload) =>
+    ipcRenderer.invoke('legal:send-agent-setup-input', payload),
   saveCourtListenerToken: (payload) =>
     ipcRenderer.invoke('legal:save-courtlistener-token', payload),
   installCourtListenerOnDefaultAgent: (payload) =>

@@ -20,7 +20,10 @@ import {
   inferCategoryFromFileName,
 } from './components/RightWorkspacePane';
 import { TutorialOverlay } from './components/TutorialOverlay';
-import { RoutingDebugDrawer } from './components/RoutingDebugDrawer';
+import {
+  RoutingDebugDrawer,
+  resolveAttorneyRedactedEntries,
+} from './components/RoutingDebugDrawer';
 import { DesktopUpdateButton } from './components/DesktopUpdateButton';
 import {
   AlertTriangle,
@@ -439,8 +442,14 @@ export const App: React.FC = () => {
     useState<StudioTab>('layer1_core');
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
 
-  // Tucked-away trace & peer review drawer — collapsed by default for T3 Code calmness
+  // Tucked-away trace & peer review drawers — each section expands independently
   const [expandedReviewMsgIds, setExpandedReviewMsgIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [expandedCorpusMsgIds, setExpandedCorpusMsgIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [expandedPiiMsgIds, setExpandedPiiMsgIds] = useState<
     Record<string, boolean>
   >({});
   const [showInitialDraftMsgIds, setShowInitialDraftMsgIds] = useState<
@@ -1064,6 +1073,7 @@ export const App: React.FC = () => {
     setShowNewIssueModal(true);
   };
 
+  const matterDocs = state.documents ?? [];
   const matterIssues = state.issues ?? [];
   const allWorkspaceIssues = state.allIssues ?? matterIssues;
   const activeIssue =
@@ -1649,9 +1659,12 @@ export const App: React.FC = () => {
 
             <button
               id="tour-agents-button"
-              onClick={() => setIsConnectAgentsOpen(true)}
+              onClick={() => {
+                setStudioInitialTab('providers_models');
+                setIsStudioOpen(true);
+              }}
               className="relative p-1.5 rounded-lg hover:bg-white/[0.05] hover:text-zinc-200 transition cursor-pointer"
-              title={`Connected Assistants (${readyAgentsCount} Ready)`}
+              title={`Agent Setup & Providers (${readyAgentsCount} Ready)`}
             >
               <Plug className="w-3.5 h-3.5" />
               {readyAgentsCount > 0 && (
@@ -1884,6 +1897,21 @@ export const App: React.FC = () => {
                 }
 
                 const isReviewExpanded = Boolean(expandedReviewMsgIds[msg.id]);
+                const isCorpusExpanded = Boolean(expandedCorpusMsgIds[msg.id]);
+                const isPiiExpanded = Boolean(expandedPiiMsgIds[msg.id]);
+                const msgCorpusContext = [
+                  ...msg.toolCalls.map(
+                    (tc) =>
+                      `${JSON.stringify(tc.args || {})}\n${tc.rawOutput || ''}`
+                  ),
+                  ...matterDocs.map((d) => `${d.title}\n${d.content}`),
+                  msg.content || '',
+                ].join('\n');
+                const msgRedactedEntries = resolveAttorneyRedactedEntries(
+                  msg.piiAudit,
+                  activeMatter,
+                  msgCorpusContext
+                );
                 const showingInitialDraft = Boolean(
                   showInitialDraftMsgIds[msg.id]
                 );
@@ -1928,23 +1956,9 @@ export const App: React.FC = () => {
                     }
                     className="space-y-3 group"
                   >
-                    {/* T3 Code Style Quiet Collapsible "Worked for ..." Trace Summary Line */}
+                    {/* T3 Code Style Quiet Collapsible Trace Summary Bar — Independent toggles for Corpus, Peer Review, and PII */}
                     <div className="flex items-center justify-between gap-3">
-                      <button
-                        id={
-                          msg.adversarialReviews.length > 0
-                            ? 'tour-trace-summary-btn'
-                            : undefined
-                        }
-                        onClick={() =>
-                          setExpandedReviewMsgIds((prev) => ({
-                            ...prev,
-                            [msg.id]: !prev[msg.id],
-                          }))
-                        }
-                        className="inline-flex items-center gap-1.5 text-[12px] text-zinc-500 hover:text-zinc-300 transition cursor-pointer"
-                        title="Click to inspect research tool calls, multi-LLM peer review objections, and PII audit"
-                      >
+                      <div className="inline-flex flex-wrap items-center gap-1.5 text-[12px] text-zinc-500">
                         {(msg.content || '').startsWith('### Model Call Error') ? (
                           <span className="text-rose-400 font-medium inline-flex items-center gap-1">
                             <AlertTriangle className="w-3.5 h-3.5" />
@@ -1955,41 +1969,97 @@ export const App: React.FC = () => {
                         ) : (
                           <span>Worked for {durationLabel}</span>
                         )}
+
                         {msg.toolCalls.length > 0 && (
                           <>
                             <span>•</span>
-                            <span>
-                              {msg.toolCalls.length} corpus{' '}
-                              {msg.toolCalls.length === 1 ? 'search' : 'searches'}
-                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedCorpusMsgIds((prev) => ({
+                                  ...prev,
+                                  [msg.id]: !prev[msg.id],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 hover:text-zinc-200 transition cursor-pointer"
+                              title="Click to toggle Corpus & Precedent Searches"
+                            >
+                              <span>
+                                {msg.toolCalls.length} corpus{' '}
+                                {msg.toolCalls.length === 1
+                                  ? 'search'
+                                  : 'searches'}
+                              </span>
+                              {isCorpusExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-zinc-400" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+                              )}
+                            </button>
                           </>
                         )}
+
                         {msg.adversarialReviews.length > 0 && (
                           <>
                             <span>•</span>
-                            <span className="text-emerald-400/85">
-                              Peer Reviewed ({msg.adversarialReviews.length} checks
-                              {totalObjections > 0
-                                ? `, ${totalObjections} cured`
-                                : ''}
-                              )
-                            </span>
+                            <button
+                              type="button"
+                              id="tour-trace-summary-btn"
+                              onClick={() =>
+                                setExpandedReviewMsgIds((prev) => ({
+                                  ...prev,
+                                  [msg.id]: !prev[msg.id],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 text-emerald-400/85 hover:text-emerald-300 transition cursor-pointer"
+                              title="Click to toggle Second-Chair Peer Review objections and cures"
+                            >
+                              <span>
+                                Peer Reviewed ({msg.adversarialReviews.length}{' '}
+                                checks
+                                {totalObjections > 0
+                                  ? `, ${totalObjections} cured`
+                                  : ''}
+                                )
+                              </span>
+                              {isReviewExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-emerald-400" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-emerald-500/70" />
+                              )}
+                            </button>
                           </>
                         )}
+
                         {msg.piiAudit && (
                           <>
                             <span>•</span>
-                            <span className="text-emerald-400/85">
-                              PII Protected ({msg.piiAudit.entitiesDetectedCount})
-                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedPiiMsgIds((prev) => ({
+                                  ...prev,
+                                  [msg.id]: !prev[msg.id],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 text-emerald-400/85 hover:text-emerald-300 transition cursor-pointer"
+                              title="Click to view original confidential identifiers held locally on this machine"
+                            >
+                              <span>
+                                PII Protected (
+                                {msgRedactedEntries.length ||
+                                  msg.piiAudit.entitiesDetectedCount}
+                                )
+                              </span>
+                              {isPiiExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-emerald-400" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-emerald-500/70" />
+                              )}
+                            </button>
                           </>
                         )}
-                        {isReviewExpanded ? (
-                          <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
-                        )}
-                      </button>
+                      </div>
 
                       {/* Quiet Right Actions on Hover */}
                       <div className="flex items-center gap-2 opacity-75 group-hover:opacity-100 transition">
@@ -2085,7 +2155,134 @@ export const App: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Expanded Trace Drawer (Tucked Away by Default) */}
+                    {/* 1. Independent PII / Local Redaction Drawer (Toggled ONLY by clicking "PII Protected") */}
+                    {isPiiExpanded && msg.piiAudit && (
+                      <div className="p-4 rounded-xl bg-[#111115] border border-emerald-500/25 space-y-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-[11.5px] font-semibold text-emerald-300 flex items-center gap-1.5">
+                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>
+                              Confidential Information Held on This Machine (Redacted Before Cloud Dispatch)
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-[10px] text-emerald-400 font-medium">
+                              {msg.piiAudit.rehydrationSuccessful
+                                ? 'Names Restored in Final Draft: Verified'
+                                : 'Draft Restoration Pending'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setIsRoutingDrawerOpen(true)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/25 text-[10px] transition cursor-pointer"
+                            >
+                              <span>Open Full Routing Inspector</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {msgRedactedEntries.length > 0 ? (
+                          <div className="overflow-x-auto rounded-lg border border-white/[0.08] bg-black/40">
+                            <table className="w-full text-left border-collapse text-[11px]">
+                              <thead>
+                                <tr className="border-b border-white/[0.08] bg-white/[0.03] text-[10px] uppercase tracking-wider text-zinc-400">
+                                  <th className="px-2.5 py-1.5 font-semibold">
+                                    Identifier Type
+                                  </th>
+                                  <th className="px-2.5 py-1.5 font-semibold">
+                                    Original Value Kept Local (Never Sent to Cloud)
+                                  </th>
+                                  <th className="px-2.5 py-1.5 font-semibold">
+                                    Placeholder Sent to Cloud Model
+                                  </th>
+                                  <th className="px-2.5 py-1.5 font-semibold">
+                                    Final Work Product
+                                  </th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-white/[0.05]">
+                                {msgRedactedEntries.map((entry, idx) => (
+                                  <tr
+                                    key={`${entry.placeholder}-${idx}`}
+                                    className="hover:bg-white/[0.02]"
+                                  >
+                                    <td className="px-2.5 py-1.5 text-zinc-300 font-medium">
+                                      {entry.categoryLabel}
+                                    </td>
+                                    <td className="px-2.5 py-1.5">
+                                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-semibold">
+                                        {entry.localValue}
+                                      </span>
+                                    </td>
+                                    <td className="px-2.5 py-1.5 font-mono text-amber-300">
+                                      {entry.placeholder}
+                                    </td>
+                                    <td className="px-2.5 py-1.5 text-emerald-400 text-[10px]">
+                                      Restored locally
+                                      {entry.occurrenceCount > 1
+                                        ? ` (${entry.occurrenceCount}×)`
+                                        : ''}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        ) : (
+                          <div className="px-3 py-2 rounded bg-black/30 border border-white/[0.06] text-[11px] text-zinc-400">
+                            No personal identifiers or docket numbers were detected in this turn.
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* 2. Independent Corpus & Precedent Searches Drawer (Toggled ONLY by clicking "N corpus searches") */}
+                    {isCorpusExpanded && msg.toolCalls.length > 0 && (
+                      <div className="p-4 rounded-xl bg-[#111115] border border-white/[0.07] space-y-2 text-xs">
+                        <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                          Corpus & Precedent Searches ({msg.toolCalls.length})
+                        </div>
+                        <div className="space-y-1">
+                          {msg.toolCalls.map((tc) => {
+                            const isTcOpen = Boolean(expandedToolCallIds[tc.id]);
+                            return (
+                              <div key={tc.id}>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedToolCallIds((prev) => ({
+                                      ...prev,
+                                      [tc.id]: !prev[tc.id],
+                                    }))
+                                  }
+                                  className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.05] text-[11px] text-left transition cursor-pointer"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <FileSearch className="w-3 h-3 text-zinc-400 shrink-0" />
+                                    <span className="font-mono text-zinc-300 shrink-0">
+                                      {tc.toolName}
+                                    </span>
+                                    <span className="text-zinc-500 truncate">
+                                      — {tc.resultSummary}
+                                    </span>
+                                  </div>
+                                  <span className="text-[10px] font-mono text-zinc-600 shrink-0 ml-2">
+                                    {tc.durationMs}ms
+                                  </span>
+                                </button>
+                                {isTcOpen && (
+                                  <pre className="mt-1 p-2.5 rounded-lg bg-[#09090b] border border-white/[0.06] text-[11px] font-mono text-zinc-400 whitespace-pre-wrap max-h-40 overflow-y-auto">
+                                    {tc.rawOutput}
+                                  </pre>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 3. Independent Second-Chair Peer Review Drawer (Toggled ONLY by clicking "Peer Reviewed") */}
                     {isReviewExpanded && (
                       <div className="p-4 rounded-xl bg-[#111115] border border-white/[0.07] space-y-4 text-xs">
                         {/* Metadata & Controls Bar */}
@@ -2103,21 +2300,11 @@ export const App: React.FC = () => {
                                     : 'Local Air-Gapped'}
                               </span>
                             )}
-                            {msg.piiAudit && (
-                              <button
-                                onClick={() => setIsRoutingDrawerOpen(true)}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/25 text-[11px] transition cursor-pointer"
-                              >
-                                <ShieldCheck className="w-3 h-3" />
-                                <span>
-                                  Inspect PII Vault ({msg.piiAudit.entitiesDetectedCount} tokens)
-                                </span>
-                              </button>
-                            )}
                           </div>
 
                           {msg.initialDraftBeforeReview && (
                             <button
+                              type="button"
                               onClick={() =>
                                 setShowInitialDraftMsgIds((prev) => ({
                                   ...prev,
@@ -2132,51 +2319,6 @@ export const App: React.FC = () => {
                             </button>
                           )}
                         </div>
-
-                        {/* Corpus Searches / Tool Calls */}
-                        {msg.toolCalls.length > 0 && (
-                          <div className="space-y-1.5">
-                            <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                              Corpus & Precedent Searches ({msg.toolCalls.length})
-                            </div>
-                            <div className="space-y-1">
-                              {msg.toolCalls.map((tc) => {
-                                const isTcOpen = Boolean(expandedToolCallIds[tc.id]);
-                                return (
-                                  <div key={tc.id}>
-                                    <button
-                                      onClick={() =>
-                                        setExpandedToolCallIds((prev) => ({
-                                          ...prev,
-                                          [tc.id]: !prev[tc.id],
-                                        }))
-                                      }
-                                      className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.05] text-[11px] text-left transition cursor-pointer"
-                                    >
-                                      <div className="flex items-center gap-2 min-w-0">
-                                        <FileSearch className="w-3 h-3 text-zinc-400 shrink-0" />
-                                        <span className="font-mono text-zinc-300 shrink-0">
-                                          {tc.toolName}
-                                        </span>
-                                        <span className="text-zinc-500 truncate">
-                                          — {tc.resultSummary}
-                                        </span>
-                                      </div>
-                                      <span className="text-[10px] font-mono text-zinc-600 shrink-0 ml-2">
-                                        {tc.durationMs}ms
-                                      </span>
-                                    </button>
-                                    {isTcOpen && (
-                                      <pre className="mt-1 p-2.5 rounded-lg bg-[#09090b] border border-white/[0.06] text-[11px] font-mono text-zinc-400 whitespace-pre-wrap max-h-40 overflow-y-auto">
-                                        {tc.rawOutput}
-                                      </pre>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
 
                         {/* Multi-LLM Peer Review Cards */}
                         {msg.adversarialReviews.length > 0 && (
@@ -2496,7 +2638,8 @@ export const App: React.FC = () => {
                       value={turnProvider}
                       onChange={(e) => {
                         if (e.target.value === '__connect__') {
-                          setIsConnectAgentsOpen(true);
+                          setStudioInitialTab('providers_models');
+                          setIsStudioOpen(true);
                           return;
                         }
                         handleProviderChange(e.target.value as LLMProviderId);
@@ -2679,6 +2822,9 @@ export const App: React.FC = () => {
             }
           }}
           activeMatter={activeMatter}
+          matterCorpusContext={matterDocs
+            .map((d) => `${d.title}\n${d.content}`)
+            .join('\n')}
           settings={state.privacyRoutingSettings}
           recentLogs={state.recentRoutingLogs}
           ancillaryRegistry={state.ancillaryModelRegistry}
@@ -3013,8 +3159,25 @@ export const App: React.FC = () => {
         initialTab={studioInitialTab}
         onClose={() => setIsStudioOpen(false)}
         onOpenConnectAgents={() => {
-          setIsStudioOpen(false);
-          setIsConnectAgentsOpen(true);
+          setStudioInitialTab('providers_models');
+          setIsStudioOpen(true);
+        }}
+        onStartSetupCommand={async (payload) => {
+          return ipcBridge.startAgentSetupCommand(payload);
+        }}
+        onStopSetupCommand={async (sessionId) => {
+          const next = await ipcBridge.stopAgentSetupCommand(sessionId);
+          setState(next);
+        }}
+        onSendSetupInput={async (sessionId, input) => {
+          return ipcBridge.sendAgentSetupInput(sessionId, input);
+        }}
+        onSubscribeSetupTerminal={(callback) => {
+          return ipcBridge.onAgentSetupTerminal(callback);
+        }}
+        onRefreshAgentConnections={async () => {
+          const next = await ipcBridge.refreshAgentConnections();
+          setState(next);
         }}
         promptSettings={state.promptSettings}
         adversarialConfig={state.adversarialConfig}
@@ -3460,52 +3623,6 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* T3-Style Connect Your Agents Onboarding & Multi-Account Modal */}
-      {state.agentOnboarding && (
-        <ConnectAgentsModal
-          isOpen={isConnectAgentsOpen}
-          isTutorialActive={isTutorialOpen}
-          onClose={() => setIsConnectAgentsOpen(false)}
-          onboarding={state.agentOnboarding}
-          matters={state.matters}
-          activeMatterId={activeMatter?.id ?? ''}
-          onCompleteOnboarding={async () => {
-            const next = await ipcBridge.completeAgentOnboarding();
-            setState(next);
-          }}
-          onRefreshConnections={async () => {
-            const next = await ipcBridge.refreshAgentConnections();
-            setState(next);
-          }}
-          onAddCodexAccount={async (label) => {
-            const next = await ipcBridge.addCodexAccount(label);
-            setState(next);
-          }}
-          onRemoveCodexAccount={async (instanceId) => {
-            const next = await ipcBridge.removeCodexAccount(instanceId);
-            setState(next);
-          }}
-          onStartSetupCommand={async (payload) => {
-            return ipcBridge.startAgentSetupCommand(payload);
-          }}
-          onStopSetupCommand={async (sessionId) => {
-            const next = await ipcBridge.stopAgentSetupCommand(sessionId);
-            setState(next);
-          }}
-          onOpenExternalUrl={async (url) => {
-            await ipcBridge.openExternalUrl(url);
-          }}
-          onSubscribeSetupTerminal={(callback) => {
-            return ipcBridge.onAgentSetupTerminal(callback);
-          }}
-          onSelectMatter={async (matterId) => {
-            const next = await ipcBridge.selectMatter(matterId);
-            setState(next);
-          }}
-          onOpenNewMatterModal={openNewMatterModal}
-        />
-      )}
-
       {/* Interactive Guided Tour & Tutorial Overlay */}
       <TutorialOverlay
         isOpen={isTutorialOpen}
@@ -3537,8 +3654,9 @@ export const App: React.FC = () => {
             }
             setIsStudioOpen(true);
           } else if (uiState.openDialog === 'connect_agents') {
-            setIsStudioOpen(false);
-            setIsConnectAgentsOpen(true);
+            setIsConnectAgentsOpen(false);
+            setStudioInitialTab('providers_models');
+            setIsStudioOpen(true);
           } else {
             setIsStudioOpen(false);
             setIsConnectAgentsOpen(false);

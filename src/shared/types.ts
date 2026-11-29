@@ -360,6 +360,7 @@ export interface AgentConnectionInstance {
   shadowHomePath: string;
   installCommand: string;
   loginCommand: string;
+  consoleLoginCommand?: string;
   isAdditionalAccount?: boolean;
 }
 
@@ -416,21 +417,32 @@ export interface AgentSetupTerminalEvent {
   instanceId: string;
   driver: 'codex' | 'claudeAgent' | 'antigravity';
   command: string;
-  phase: 'preparing' | 'running' | 'completed' | 'failed';
+  phase: 'preparing' | 'running' | 'awaiting_input' | 'completed' | 'failed';
   output: string;
   exitCode?: number | null;
   detectedAuthUrl?: string | null;
+  awaitingCodeInput?: boolean;
 }
 
 export type RouteTier = 'LOCAL_PRIVATE' | 'FAST_ECONOMY' | 'FRONTIER_REASONING';
 
 export type RoutingPolicyMode = 'smart_routing' | 'force_frontier' | 'local_only_airgapped';
 
+export interface PiiRedactedEntry {
+  placeholder: string;
+  localValue: string;
+  category: string;
+  categoryLabel: string;
+  occurrenceCount: number;
+}
+
 export interface PiiMaskingAudit {
   entitiesDetectedCount: number;
   categories: Record<string, number>;
   tokensMasked: string[];
   rehydrationSuccessful: boolean;
+  redactedEntries?: PiiRedactedEntry[];
+  scrubbedPromptPreview?: string;
 }
 
 export interface RoutingDecisionLog {

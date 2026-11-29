@@ -1,4 +1,4 @@
-import { Matter, PiiMaskingAudit } from '../../../shared/types';
+import { Matter, PiiMaskingAudit, PiiRedactedEntry } from '../../../shared/types';
 import { SecretEncryptor } from '../../db/database';
 
 export interface MatterRosterEntity {
@@ -10,10 +10,42 @@ export interface MatterRosterEntity {
 export class PiiScrubberVault {
   private pseudonymToOriginal = new Map<string, string>();
   private originalToPseudonym = new Map<string, string>();
+  private pseudonymToCategory = new Map<string, string>();
   private categoryCounts: Record<string, number> = {};
   private tokenIndexCounters: Record<string, number> = {};
 
   constructor(private encryptor?: SecretEncryptor) {}
+
+  public static formatCategoryLabel(category: string): string {
+    switch (category) {
+      case 'CLIENT_NAME':
+        return 'Client / Party Name';
+      case 'DOCKET_ID':
+        return 'Docket / Case Number';
+      case 'OFFICER_NAME':
+        return 'Law Enforcement Witness';
+      case 'JUDGE_NAME':
+        return 'Judicial Officer';
+      case 'WITNESS_NAME':
+        return 'Fact Witness';
+      case 'SSN':
+        return 'Social Security / Tax ID';
+      case 'DOB':
+        return 'Date of Birth';
+      case 'PHONE':
+        return 'Telephone Number';
+      case 'EMAIL':
+        return 'Email Address';
+      case 'ADDRESS':
+        return 'Street Address';
+      case 'DRIVER_LICENSE':
+        return 'Driver License Number';
+      case 'FINANCIAL_ACCOUNT':
+        return 'Financial Account Number';
+      default:
+        return 'Confidential Identifier';
+    }
+  }
 
   /**
    * Shields legal citations, Bates stamps, and BWC timestamps with temporary safe tokens
@@ -85,6 +117,7 @@ export class PiiScrubberVault {
 
     this.originalToPseudonym.set(trimmed, pseudonym);
     this.pseudonymToOriginal.set(pseudonym, trimmed);
+    this.pseudonymToCategory.set(pseudonym, category);
 
     this.categoryCounts[category] = (this.categoryCounts[category] || 0) + 1;
     return pseudonym;
@@ -95,15 +128,22 @@ export class PiiScrubberVault {
    */
   public registerMatterRoster(matter: Matter, extraRoster: MatterRosterEntity[] = []): void {
     if (matter.clientName) {
-      this.registerMapping(matter.clientName, 'CLIENT_NAME', 'CLIENT_DEFENDANT');
+      const clientTok = this.registerMapping(
+        matter.clientName,
+        'CLIENT_NAME',
+        'CLIENT_DEFENDANT'
+      );
+      const upperFull = matter.clientName.trim().toUpperCase();
+      if (upperFull.length > 2) {
+        this.originalToPseudonym.set(upperFull, clientTok);
+      }
       // Also register individual parts if first & last name distinct
       const parts = matter.clientName.trim().split(/\s+/);
       if (parts.length > 1) {
         for (const part of parts) {
           if (part.length > 2 && !['and', 'the', 'von', 'del', 'van'].includes(part.toLowerCase())) {
             // Map individual name component to the client token
-            const existingToken = this.originalToPseudonym.get(matter.clientName)!;
-            this.originalToPseudonym.set(part, existingToken);
+            this.originalToPseudonym.set(part, clientTok);
           }
         }
       }
@@ -120,7 +160,18 @@ export class PiiScrubberVault {
     }
 
     for (const entity of extraRoster) {
-      this.registerMapping(entity.name, entity.category, entity.tokenPrefix);
+      const tok = this.registerMapping(entity.name, entity.category, entity.tokenPrefix);
+      // If an officer or judge has a multi-word name like "Trooper Garrett Cole",
+      // also map "Trooper Cole" / "Officer Cole" to the same token so short references aren't assigned a new witness number.
+      const words = entity.name.trim().split(/\s+/);
+      if (words.length >= 3) {
+        const titleWord = words[0];
+        const lastName = words[words.length - 1];
+        const shortTitleName = `${titleWord} ${lastName}`;
+        if (!this.originalToPseudonym.has(shortTitleName)) {
+          this.originalToPseudonym.set(shortTitleName, tok);
+        }
+      }
     }
   }
 
@@ -216,7 +267,19 @@ export class PiiScrubberVault {
     const tokensMasked = activePseudonyms;
     const entitiesDetectedCount = activePseudonyms.length;
 
-    // Self-audit: verify rehydration restores correctly for active masked tokens
+    const redactedEntries: PiiRedactedEntry[] = activePseudonyms.map((tok) => {
+      const cat = this.pseudonymToCategory.get(tok) || 'CLIENT_NAME';
+      const occurrences = Math.max(1, scrubbedText.split(tok).length - 1);
+      return {
+        placeholder: tok,
+        localValue: this.pseudonymToOriginal.get(tok) || '',
+        category: cat,
+        categoryLabel: PiiScrubberVault.formatCategoryLabel(cat),
+        occurrenceCount: occurrences,
+      };
+    });
+
+    // Self-audit: verify restoration restores correctly for active masked tokens
     const testRehydration = this.rehydrate(scrubbedText);
     const rehydrationSuccessful = activePseudonyms.length === 0 || activePseudonyms.every((tok) => {
       const orig = this.pseudonymToOriginal.get(tok);
@@ -230,7 +293,57 @@ export class PiiScrubberVault {
         categories: { ...this.categoryCounts },
         tokensMasked,
         rehydrationSuccessful,
+        redactedEntries,
+        scrubbedPromptPreview: scrubbedText.slice(0, 600),
       },
+    };
+  }
+
+  /**
+   * Builds a combined redaction audit across both the attorney's prompt and retrieved discovery corpus excerpts
+   * so the attorney can see every confidential identifier held locally on this machine.
+   */
+  public buildCombinedAudit(
+    scrubbedPrompt: string,
+    scrubbedCorpus: string
+  ): PiiMaskingAudit {
+    const combinedScrubbed = `${scrubbedPrompt || ''}\n${scrubbedCorpus || ''}`;
+    const activePseudonyms = Array.from(this.pseudonymToOriginal.keys()).filter(
+      (tok) => combinedScrubbed.includes(tok)
+    );
+    const redactedEntries: PiiRedactedEntry[] = activePseudonyms.map((tok) => {
+      const cat = this.pseudonymToCategory.get(tok) || 'CLIENT_NAME';
+      const occurrences = Math.max(1, combinedScrubbed.split(tok).length - 1);
+      return {
+        placeholder: tok,
+        localValue: this.pseudonymToOriginal.get(tok) || '',
+        category: cat,
+        categoryLabel: PiiScrubberVault.formatCategoryLabel(cat),
+        occurrenceCount: occurrences,
+      };
+    });
+
+    const activeCategories: Record<string, number> = {};
+    for (const entry of redactedEntries) {
+      activeCategories[entry.category] =
+        (activeCategories[entry.category] || 0) + 1;
+    }
+
+    const testRestored = this.rehydrate(combinedScrubbed);
+    const rehydrationSuccessful =
+      activePseudonyms.length === 0 ||
+      activePseudonyms.every((tok) => {
+        const orig = this.pseudonymToOriginal.get(tok);
+        return !orig || testRestored.includes(orig);
+      });
+
+    return {
+      entitiesDetectedCount: activePseudonyms.length,
+      categories: activeCategories,
+      tokensMasked: activePseudonyms,
+      rehydrationSuccessful,
+      redactedEntries,
+      scrubbedPromptPreview: (scrubbedPrompt || '').slice(0, 600),
     };
   }
 

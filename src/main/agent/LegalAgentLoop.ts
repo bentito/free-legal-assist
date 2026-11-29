@@ -281,12 +281,33 @@ export class LegalAgentLoop {
       } catch (err) {
         primaryCallFailed = true;
         const errMsg = (err as Error).message.replace(/[\r\n]+/g, ' ');
+        const isNotLoggedIn =
+          /not logged in|please run \/login|unauthenticated/i.test(errMsg);
+        const readyAlternatives = this.db
+          .listProviderConfigs()
+          .filter(
+            (p) =>
+              p.enabled !== false &&
+              p.hasApiKey &&
+              p.id !== effectivePrimaryProvider
+          )
+          .flatMap((p) =>
+            p.availableModels.slice(0, 2).map((m) => `\`${m.id}\``)
+          )
+          .slice(0, 3);
+        const exampleModelsStr =
+          readyAlternatives.length > 0
+            ? readyAlternatives.join(', ')
+            : '`gpt-6-luna`, `gemini-3.8-pro`, or `claude-sonnet-5-5`';
+        const guidanceLine = isNotLoggedIn
+          ? `No draft was generated because **${effectivePrimaryProvider.toUpperCase()}** is not signed in. Open **Connect Agents** or **Settings → Agent Setup & Providers** to sign in (\`claude auth login\` for Claude Pro/Max/Ultra, \`claude auth login --console\` for Anthropic Console billing, or paste an \`ANTHROPIC_API_KEY\`), or choose an active model (such as ${exampleModelsStr}) in the composer picker.`
+          : `No draft was generated because the model call failed. Verify the selected model ID (**${effectivePrimaryModel}**) and API credentials in **Settings → Agent Setup & Providers**, or choose an active model (such as ${exampleModelsStr}) in the composer picker.`;
         candidateDraft = [
           `### Model Call Error — ${effectivePrimaryProvider.toUpperCase()} (${effectivePrimaryModel})`,
           ``,
           `**Error**: ${errMsg}`,
           ``,
-          `No draft was generated because the model call failed. Verify the selected model ID (**${effectivePrimaryModel}**) and API credentials in **Settings → Providers & Models**, or choose an active model (such as \`claude-sonnet-5-5\`, \`claude-opus-5-5\`, or \`claude-haiku-5-5\`) in the composer picker.`,
+          guidanceLine,
         ].join('\n');
         emit({
           phase: 'error',
@@ -346,19 +367,43 @@ export class LegalAgentLoop {
           'Auditing citations, record pinpoints, and legal reasoning before presenting final answer',
       });
 
+      const scrubbedToolCalls: ToolCallRecord[] = toolCalls.map((tc) => ({
+        ...tc,
+        rawOutput: vault.scrub(tc.rawOutput || '').scrubbedText,
+      }));
+
       const gateResult = await this.adversarialCoordinator.runAdversarialGate({
         messageId: assistantMessageId,
         round: 1,
         userPrompt: scrubbedPrompt,
         candidateDraft,
-        toolCalls,
+        toolCalls: scrubbedToolCalls,
         matter,
         assembledPrompts: assembled,
         config: advConfig,
       });
 
-      allReviews.push(...gateResult.reviews);
-      for (const rev of gateResult.reviews) {
+      const rehydratedReviews: AdversarialReviewRecord[] = gateResult.reviews.map(
+        (rev) => ({
+          ...rev,
+          dissentingConsiderations: this.privacyRouter.rehydrate(
+            rev.dissentingConsiderations || '',
+            vault
+          ),
+          objections: (rev.objections || []).map((obj) => ({
+            ...obj,
+            location: this.privacyRouter.rehydrate(obj.location || '', vault),
+            critique: this.privacyRouter.rehydrate(obj.critique || '', vault),
+            requiredFix: this.privacyRouter.rehydrate(
+              obj.requiredFix || '',
+              vault
+            ),
+          })),
+        })
+      );
+
+      allReviews.push(...rehydratedReviews);
+      for (const rev of rehydratedReviews) {
         emit({
           phase: 'adversarial_review',
           statusText: `${rev.criticTitle} (${rev.model}): ${rev.verdict} (${rev.objections.length} objection(s))`,

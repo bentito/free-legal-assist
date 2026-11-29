@@ -168,6 +168,10 @@ declare global {
         customCommand?: string;
       }): Promise<{ sessionId: string }>;
       stopAgentSetupCommand(payload: { sessionId: string }): Promise<AppBootstrapState>;
+      sendAgentSetupInput?(payload: {
+        sessionId: string;
+        input: string;
+      }): Promise<{ sent: boolean }>;
       saveCourtListenerToken(payload: { token: string }): Promise<AppBootstrapState>;
       installCourtListenerOnDefaultAgent(payload?: {
         driver?: 'codex' | 'claudeAgent' | 'antigravity' | 'all';
@@ -498,6 +502,16 @@ export const ipcBridge = {
     return window.lexharness!.stopAgentSetupCommand({ sessionId });
   },
 
+  async sendAgentSetupInput(
+    sessionId: string,
+    input: string
+  ): Promise<{ sent: boolean }> {
+    if (window.lexharness?.sendAgentSetupInput) {
+      return window.lexharness.sendAgentSetupInput({ sessionId, input });
+    }
+    return { sent: false };
+  },
+
   async saveCourtListenerToken(token: string): Promise<AppBootstrapState> {
     return window.lexharness!.saveCourtListenerToken({ token });
   },
@@ -523,7 +537,13 @@ export const ipcBridge = {
   },
 
   async openExternalUrl(url: string): Promise<void> {
-    return window.lexharness!.openExternalUrl({ url });
+    const clean = (url || '').trim();
+    if (!clean) return;
+    if (window.lexharness?.openExternalUrl) {
+      await window.lexharness.openExternalUrl({ url: clean });
+      return;
+    }
+    window.open(clean, '_blank', 'noopener,noreferrer');
   },
 
   async createDocument(payload: {

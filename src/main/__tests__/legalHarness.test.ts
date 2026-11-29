@@ -458,6 +458,111 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
     if (!claudeStatus.installed) {
       expect(realProbe.configuredAgentDriver).not.toBe('claudeAgent');
     }
+
+    // 5. Verify parseClaudeAuthInfo does NOT falsely report Ready/authenticated just because ~/.claude and ~/.claude.json exist
+    const unauthClaudeDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'lexharness-claude-unauth-')
+    );
+    try {
+      const unauthJsonPath = path.join(unauthClaudeDir, '.claude.json');
+      fs.writeFileSync(
+        unauthJsonPath,
+        JSON.stringify({
+          numStartups: 3,
+          machineID: 'test-machine',
+          mcpServers: { courtlistener: { command: 'npx', args: ['-y', 'courtlistener-mcp'] } },
+        }),
+        'utf8'
+      );
+
+      const unauthParse = CliAgentDriverManager.parseClaudeAuthInfo({
+        effectiveHome: unauthClaudeDir,
+        claudeJsonPath: unauthJsonPath,
+        hasApiKey: false,
+      });
+      expect(unauthParse.authenticated).toBe(false);
+
+      // With API key configured, it reports authenticated
+      const apiKeyParse = CliAgentDriverManager.parseClaudeAuthInfo({
+        effectiveHome: unauthClaudeDir,
+        claudeJsonPath: unauthJsonPath,
+        hasApiKey: true,
+      });
+      expect(apiKeyParse.authenticated).toBe(true);
+      expect(apiKeyParse.authLabel).toBe('Anthropic API Key');
+
+      // With oauthAccount in .claude.json, it reports authenticated with email
+      fs.writeFileSync(
+        unauthJsonPath,
+        JSON.stringify({
+          oauthAccount: {
+            accountUuid: 'uuid-123',
+            emailAddress: 'counsel@firm.org',
+          },
+        }),
+        'utf8'
+      );
+      const oauthParse = CliAgentDriverManager.parseClaudeAuthInfo({
+        effectiveHome: unauthClaudeDir,
+        claudeJsonPath: unauthJsonPath,
+        hasApiKey: false,
+      });
+      expect(oauthParse.authenticated).toBe(true);
+      expect(oauthParse.email).toBe('counsel@firm.org');
+    } finally {
+      fs.rmSync(unauthClaudeDir, { recursive: true, force: true });
+    }
+
+    // 6. Verify OAuth URL extraction across ANSI/OSC-8 terminal sequences and awaiting-code detection
+    const fullOAuthUrl =
+      'https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload+user%3Aplugins+user%3Aprivacy_consents%3Awrite&code_challenge=AefrJP6vJVf6SwYZtJ075nS_l46tZIstgF1n9lNxITc&code_challenge_method=S256&state=TOIESEU3f6PAZiH3vrRcGsBmDJ--SswvHFdjE5OYYOE';
+    const rawOscOutput = `Opening browser to sign in…\r\nIf the browser didn't open, visit: \x1b]8;;${fullOAuthUrl}\x07${fullOAuthUrl}\x1b]8;;\x07\r\nPaste code here if prompted > `;
+    expect(CliAgentDriverManager.extractDetectedAuthUrl(rawOscOutput)).toBe(
+      fullOAuthUrl
+    );
+    expect(CliAgentDriverManager.isAwaitingTerminalInput(rawOscOutput)).toBe(
+      true
+    );
+
+    // 7. Verify environment variable references ($ANTHROPIC_API_KEY, ${ANTHROPIC_API_KEY}, $ANTHROPI_API_KEY) resolve in clear-text Environment Variables & API keys
+    const prevAnthropicEnv = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-test-from-shell-env-999';
+    try {
+      expect(
+        CliAgentDriverManager.resolveEnvReference('$ANTHROPIC_API_KEY')
+      ).toBe('sk-ant-test-from-shell-env-999');
+      expect(
+        CliAgentDriverManager.resolveEnvReference('${ANTHROPIC_API_KEY}')
+      ).toBe('sk-ant-test-from-shell-env-999');
+      expect(
+        CliAgentDriverManager.resolveEnvReference(
+          '$ANTHROPI_API_KEY',
+          'ANTHROPIC_API_KEY'
+        )
+      ).toBe('sk-ant-test-from-shell-env-999');
+
+      db.saveProviderCredential({
+        providerId: 'claude-cli',
+        apiKey: '',
+        environmentVars: [
+          {
+            name: 'ANTHROPIC_API_KEY',
+            value: '$ANTHROPI_API_KEY',
+            sensitive: false,
+          },
+        ],
+      });
+      expect(db.hasStoredApiKey('claude-cli')).toBe(true);
+      expect(db.getDecryptedApiKey('claude-cli')).toBe(
+        'sk-ant-test-from-shell-env-999'
+      );
+    } finally {
+      if (prevAnthropicEnv === undefined) {
+        delete process.env.ANTHROPIC_API_KEY;
+      } else {
+        process.env.ANTHROPIC_API_KEY = prevAnthropicEnv;
+      }
+    }
   });
 
   it('migrates legacy SQLite databases with messages.thread_id NOT NULL without errors', async () => {

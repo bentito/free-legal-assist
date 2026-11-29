@@ -68,9 +68,13 @@ export class LocalPrivacyModelRouter {
       vault.registerMatterRoster(matter, [ent]);
     }
 
-    // 3. Bidirectional PII stripping pass
+    // 3. Bidirectional PII stripping pass across both prompt and retrieved discovery corpus
     const scrubbedPromptResult = vault.scrub(userPrompt);
     const scrubbedCorpusResult = vault.scrub(corpusExcerpts);
+    const combinedPiiAudit = vault.buildCombinedAudit(
+      scrubbedPromptResult.scrubbedText,
+      scrubbedCorpusResult.scrubbedText
+    );
 
     // 4. Token metrics estimation (~4 characters per token)
     const rawPromptLength = userPrompt.length;
@@ -160,7 +164,7 @@ export class LocalPrivacyModelRouter {
         frontierBaselineCostUSD,
         estimatedSavingsUSD,
       },
-      piiAudit: scrubbedPromptResult.audit,
+      piiAudit: combinedPiiAudit,
     };
 
     // 10. Record decision telemetry to SQLite & JSONL

@@ -43,13 +43,135 @@ export class CliAgentDriverManager {
     { status: ProviderRuntimeStatus; timestamp: number }
   >();
   private static versionCache = new Map<string, string>();
+  private static shellEnvCache = new Map<string, string>();
   private static CACHE_TTL_MS = 30_000;
   private static lastCheckedAt: string = new Date().toISOString();
   private static cachedMachineLabel: string | null = null;
   private static activeSetupSessions = new Map<string, ChildProcess>();
+  private static activeSetupSessionListeners = new Map<
+    string,
+    {
+      instanceId: string;
+      driver: 'codex' | 'claudeAgent' | 'antigravity';
+      command: string;
+      getOutput: () => string;
+      appendOutput: (text: string) => void;
+      getDetectedAuthUrl: () => string | null;
+      onEvent: (event: AgentSetupTerminalEvent) => void;
+    }
+  >();
 
   static getLastCheckedAt(): string {
     return this.lastCheckedAt;
+  }
+
+  /**
+   * Looks up an environment variable by name from `process.env`, falling back on macOS/Linux
+   * to the user's interactive login shell (`$SHELL -ilc`) and shell profile files (`~/.zshrc`, etc.)
+   * so GUI Electron builds launched from Finder/Dock still resolve shell exports like `$ANTHROPIC_API_KEY`.
+   */
+  static lookupHostEnvVar(rawVarName: string): string {
+    const varName = (rawVarName || '').trim().replace(/^[$%{}]+|[%{}]+$/g, '');
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) {
+      return '';
+    }
+
+    const candidates = [varName];
+    // Handle common typo `$ANTHROPI_API_KEY` -> `ANTHROPIC_API_KEY`
+    if (varName === 'ANTHROPI_API_KEY') {
+      candidates.push('ANTHROPIC_API_KEY');
+    }
+
+    for (const name of candidates) {
+      const direct = process.env[name];
+      if (typeof direct === 'string' && direct.trim().length > 0) {
+        return direct.trim();
+      }
+      if (this.shellEnvCache.has(name)) {
+        const cached = this.shellEnvCache.get(name) || '';
+        if (cached.length > 0) return cached;
+      }
+    }
+
+    if (
+      process.platform !== 'win32' &&
+      (!process.env.VITEST || Boolean(process.env.TEST_LIVE_CLI))
+    ) {
+      const shellBin = process.env.SHELL || '/bin/zsh';
+      for (const name of candidates) {
+        if (this.shellEnvCache.has(name)) continue;
+        try {
+          const out = execFileSync(
+            shellBin,
+            [
+              '-ilc',
+              `printf "__LEX_ENV_START__%s__LEX_ENV_END__" "\${${name}:-}"`,
+            ],
+            {
+              encoding: 'utf8',
+              cwd: this.getSafeFallbackCwd(),
+              stdio: ['ignore', 'pipe', 'ignore'],
+              timeout: 2500,
+            }
+          );
+          const match = out.match(/__LEX_ENV_START__([\s\S]*?)__LEX_ENV_END__/);
+          const resolved = match ? match[1].trim() : '';
+          this.shellEnvCache.set(name, resolved);
+          if (resolved.length > 0) {
+            return resolved;
+          }
+        } catch {
+          this.shellEnvCache.set(name, '');
+        }
+      }
+    }
+
+    return '';
+  }
+
+  /**
+   * Resolves a configured value that may reference an environment variable
+   * (such as `$ANTHROPIC_API_KEY`, `${ANTHROPIC_API_KEY}`, `%ANTHROPIC_API_KEY%`, or `$ANTHROPI_API_KEY`).
+   * If `rawValue` is a literal value (not starting with `$` or `%`), returns it trimmed.
+   */
+  static resolveEnvReference(
+    rawValue?: string | null,
+    fallbackVarName?: string
+  ): string {
+    if (!rawValue) return '';
+    const trimmed = rawValue.trim();
+    if (!trimmed) return '';
+
+    const singleVarMatch =
+      /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(trimmed) ||
+      /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(trimmed) ||
+      /^%([A-Za-z_][A-Za-z0-9_]*)%$/.exec(trimmed);
+
+    if (singleVarMatch) {
+      const refName = singleVarMatch[1];
+      const lookedUp = this.lookupHostEnvVar(refName);
+      if (lookedUp) return lookedUp;
+      if (
+        fallbackVarName &&
+        /^[A-Za-z_][A-Za-z0-9_]*$/.test(fallbackVarName.trim()) &&
+        fallbackVarName.trim() !== refName
+      ) {
+        const fallbackLookedUp = this.lookupHostEnvVar(fallbackVarName.trim());
+        if (fallbackLookedUp) return fallbackLookedUp;
+      }
+      return '';
+    }
+
+    if (trimmed.includes('$')) {
+      return trimmed
+        .replace(
+          /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
+          (_full, braced, bare) => this.lookupHostEnvVar(braced || bare)
+        )
+        .trim();
+    }
+
+    return trimmed;
   }
 
   /**
@@ -520,21 +642,18 @@ export class CliAgentDriverManager {
         }
       }
 
-      const hasClaudeAuth =
-        fs.existsSync(claudeJson) ||
-        fs.existsSync(effectiveHome) ||
-        Boolean(opts.hasApiKey) ||
-        Boolean(process.env.ANTHROPIC_API_KEY);
-      authenticated = hasClaudeAuth;
-      authLabel =
-        opts.hasApiKey || process.env.ANTHROPIC_API_KEY
-          ? 'Anthropic API Key'
-          : hasClaudeAuth
-            ? 'Claude subscription'
-            : 'Claude account';
+      const claudeAuth = this.parseClaudeAuthInfo({
+        binaryPath: binary,
+        effectiveHome,
+        claudeJsonPath: claudeJson,
+        hasApiKey: Boolean(opts.hasApiKey),
+      });
+      authenticated = claudeAuth.authenticated;
+      authLabel = claudeAuth.authLabel;
+      accountEmail = claudeAuth.email;
       if (!authenticated) {
         configProblems.push(
-          'Claude is installed but not signed in. Run `claude auth login` or configure ANTHROPIC_API_KEY.'
+          'Claude is installed but not signed in. Run `claude auth login` (requires Claude Pro/Max/Ultra), `claude auth login --console`, or configure ANTHROPIC_API_KEY.'
         );
       }
     } else if (providerId === 'agy-acp') {
@@ -669,6 +788,10 @@ export class CliAgentDriverManager {
     customArgs?: string;
     reasoningEffort?: string;
     cwd?: string;
+    apiKey?: string;
+    homePath?: string;
+    shadowHomePath?: string;
+    environmentVars?: { name: string; value: string }[];
     mcpInjection?: {
       claudeMcpConfigJson?: string;
       codexConfigFlags?: string[];
@@ -684,8 +807,45 @@ export class CliAgentDriverManager {
     }
 
     const baseEnv = this.getExtendedPathEnv();
+    const customEnv: Record<string, string> = {};
+    for (const entry of params.environmentVars || []) {
+      const k = entry.name?.trim();
+      if (k) {
+        const resolvedVal = this.resolveEnvReference(entry.value ?? '', k);
+        customEnv[k] = resolvedVal;
+      }
+    }
+    const defaultKeyVar =
+      params.providerId === 'claude-cli'
+        ? 'ANTHROPIC_API_KEY'
+        : params.providerId === 'codex-cli'
+          ? 'OPENAI_API_KEY'
+          : 'GEMINI_API_KEY';
+    const trimmedKey = this.resolveEnvReference(params.apiKey, defaultKeyVar);
+    if (trimmedKey) {
+      if (params.providerId === 'claude-cli') {
+        customEnv.ANTHROPIC_API_KEY = trimmedKey;
+      } else if (params.providerId === 'codex-cli') {
+        customEnv.OPENAI_API_KEY = trimmedKey;
+      } else if (params.providerId === 'agy-acp') {
+        customEnv.GEMINI_API_KEY = trimmedKey;
+      }
+    }
+    const expandTilde = (p: string) =>
+      p.trim().replace(/^~(?=$|\/|\\)/, os.homedir());
+    if (params.providerId === 'claude-cli' && params.homePath?.trim()) {
+      customEnv.CLAUDE_CONFIG_DIR = expandTilde(params.homePath);
+    }
+    if (params.providerId === 'codex-cli') {
+      const codexHome = params.shadowHomePath?.trim() || params.homePath?.trim();
+      if (codexHome) {
+        customEnv.CODEX_HOME = expandTilde(codexHome);
+      }
+    }
+
     const env: NodeJS.ProcessEnv = {
       ...baseEnv,
+      ...customEnv,
       ...(params.mcpInjection?.mcpConfigFilePath
         ? { LEXHARNESS_MCP_CONFIG_PATH: params.mcpInjection.mcpConfigFilePath }
         : {}),
@@ -908,6 +1068,13 @@ export class CliAgentDriverManager {
         if (trimmed) return trimmed;
       } catch (err) {
         lastError = err as Error;
+        if (
+          /not logged in|please run \/login|unauthenticated|unauthorized|invalid.*api[- ]?key/i.test(
+            lastError.message
+          )
+        ) {
+          break;
+        }
       }
     }
 
@@ -983,6 +1150,7 @@ export class CliAgentDriverManager {
   static invalidateStatusCache(): void {
     this.statusCache.clear();
     this.versionCache.clear();
+    this.shellEnvCache.clear();
     this.lastCheckedAt = new Date().toISOString();
   }
 
@@ -1108,6 +1276,203 @@ export class CliAgentDriverManager {
       email: null,
       subscriptionLabel: null,
     };
+  }
+
+  /**
+   * Probes Claude Code CLI authentication status without falsely treating an unauthenticated
+   * `~/.claude` directory or `~/.claude.json` file as signed in.
+   * Checks configured API keys first, then `claude auth status` JSON output (when available),
+   * and falls back to checking `oauthAccount` / `primaryApiKey` / `.credentials.json`.
+   */
+  static parseClaudeAuthInfo(params: {
+    binaryPath?: string | null;
+    effectiveHome: string;
+    claudeJsonPath: string;
+    hasApiKey?: boolean;
+  }): {
+    authenticated: boolean;
+    authLabel: string;
+    email: string | null;
+  } {
+    if (params.hasApiKey || Boolean(process.env.ANTHROPIC_API_KEY)) {
+      return {
+        authenticated: true,
+        authLabel: 'Anthropic API Key',
+        email: null,
+      };
+    }
+
+    let fileAuthenticated = false;
+    let fileEmail: string | null = null;
+    let fileAuthLabel = 'Claude account';
+
+    if (fs.existsSync(params.claudeJsonPath)) {
+      try {
+        const raw = JSON.parse(
+          fs.readFileSync(params.claudeJsonPath, 'utf8')
+        ) as {
+          oauthAccount?: {
+            accountUuid?: string;
+            emailAddress?: string;
+            email?: string;
+          } | null;
+          primaryApiKey?: string | null;
+        };
+        if (
+          typeof raw.primaryApiKey === 'string' &&
+          raw.primaryApiKey.trim().length > 0
+        ) {
+          fileAuthenticated = true;
+          fileAuthLabel = 'Anthropic API Key';
+        } else if (
+          raw.oauthAccount &&
+          (raw.oauthAccount.accountUuid ||
+            raw.oauthAccount.emailAddress ||
+            raw.oauthAccount.email)
+        ) {
+          fileAuthenticated = true;
+          fileEmail =
+            raw.oauthAccount.emailAddress?.trim() ||
+            raw.oauthAccount.email?.trim() ||
+            null;
+          fileAuthLabel = 'Claude subscription';
+        }
+      } catch {
+        // Ignore malformed .claude.json here (handled in configProblems)
+      }
+    }
+
+    const credentialsPath = path.join(params.effectiveHome, '.credentials.json');
+    if (!fileAuthenticated && fs.existsSync(credentialsPath)) {
+      try {
+        const creds = JSON.parse(fs.readFileSync(credentialsPath, 'utf8')) as {
+          claudeAiOauth?: {
+            accessToken?: string;
+            subscriptionType?: string;
+          };
+        };
+        if (
+          typeof creds.claudeAiOauth?.accessToken === 'string' &&
+          creds.claudeAiOauth.accessToken.trim().length > 0
+        ) {
+          fileAuthenticated = true;
+          fileAuthLabel = creds.claudeAiOauth.subscriptionType
+            ? `Claude (${creds.claudeAiOauth.subscriptionType})`
+            : 'Claude subscription';
+        }
+      } catch {
+        // Ignore malformed credentials file
+      }
+    }
+
+    if (
+      params.binaryPath &&
+      (!process.env.VITEST || Boolean(process.env.TEST_LIVE_CLI))
+    ) {
+      try {
+        const env: NodeJS.ProcessEnv = {
+          ...this.getExtendedPathEnv(),
+          ...(params.effectiveHome
+            ? { CLAUDE_CONFIG_DIR: params.effectiveHome }
+            : {}),
+        };
+        const out = execFileSync(params.binaryPath, ['auth', 'status'], {
+          env,
+          cwd: this.getSafeFallbackCwd(),
+          encoding: 'utf8',
+          timeout: 2500,
+        }).trim();
+        const jsonMatch = out.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]) as {
+            loggedIn?: boolean;
+            authMethod?: string;
+            email?: string | null;
+            emailAddress?: string | null;
+            subscriptionType?: string | null;
+          };
+          if (typeof parsed.loggedIn === 'boolean') {
+            if (!parsed.loggedIn) {
+              return {
+                authenticated: false,
+                authLabel: 'Claude account',
+                email: null,
+              };
+            }
+            const resolvedEmail =
+              parsed.email?.trim() ||
+              parsed.emailAddress?.trim() ||
+              fileEmail ||
+              null;
+            const resolvedLabel =
+              parsed.authMethod === 'api_key'
+                ? 'Anthropic API Key'
+                : parsed.subscriptionType
+                  ? `Claude (${parsed.subscriptionType})`
+                  : 'Claude subscription';
+            return {
+              authenticated: true,
+              authLabel: resolvedLabel,
+              email: resolvedEmail,
+            };
+          }
+        }
+      } catch {
+        // Fall back to file inspection if `claude auth status` fails
+      }
+    }
+
+    return {
+      authenticated: fileAuthenticated,
+      authLabel: fileAuthenticated ? fileAuthLabel : 'Claude account',
+      email: fileEmail,
+    };
+  }
+
+  /**
+   * Strips ANSI escape sequences (including OSC-8 terminal hyperlinks `\x1b]8;;...\x07`)
+   * and control characters from CLI terminal output.
+   */
+  static stripAnsiAndControl(raw: string): string {
+    if (!raw) return '';
+    return raw
+      .replace(/\x1b\]8;;[\s\S]*?(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+  }
+
+  /**
+   * Cleans and validates an OAuth URL detected from CLI output.
+   */
+  static normalizeDetectedAuthUrl(rawUrl: string): string {
+    const cleaned = this.stripAnsiAndControl(rawUrl)
+      .trim()
+      .replace(/[.,;)'"\]>]+$/, '');
+    return /^https?:\/\//i.test(cleaned) ? cleaned : '';
+  }
+
+  /**
+   * Extracts the latest complete OAuth sign-in URL from accumulated CLI terminal output.
+   */
+  static extractDetectedAuthUrl(rawOutput: string): string | null {
+    const cleanText = this.stripAnsiAndControl(rawOutput);
+    const matches = cleanText.match(/https:\/\/[^\s"'<>]+/gi);
+    if (!matches || matches.length === 0) return null;
+    const candidate = this.normalizeDetectedAuthUrl(
+      matches[matches.length - 1]
+    );
+    return candidate || null;
+  }
+
+  /**
+   * Detects whether a setup terminal command (such as `claude auth login`) is waiting
+   * for the user to paste an OAuth verification code into stdin.
+   */
+  static isAwaitingTerminalInput(rawOutput: string): boolean {
+    const cleanText = this.stripAnsiAndControl(rawOutput);
+    return /paste code here if prompted\s*>|enter (?:authorization |verification )?code\s*[:>]/i.test(
+      cleanText
+    );
   }
 
   /**
@@ -1878,17 +2243,24 @@ Command: ${server.command} ${server.args.join(' ')}
         : 'linux';
 
     const sharedCodexHome = path.join(home, '.codex');
-    const codexStatus = this.probeProviderStatusSync(
-      'codex-cli',
-      params.cliOverrides['codex-cli']?.binaryPath
+    const codexProviderCfg = params.providers?.find((p) => p.id === 'codex-cli');
+    const codexHasKey = Boolean(
+      codexProviderCfg?.environmentVars?.some(
+        (v) => v.name === 'OPENAI_API_KEY' && v.value.trim().length > 0
+      )
     );
+    const codexStatus = this.probeProviderStatusSync('codex-cli', {
+      customBinaryPath: params.cliOverrides['codex-cli']?.binaryPath,
+      hasApiKey: codexHasKey,
+    });
     const codexAuth = this.parseCodexAuthInfo(sharedCodexHome);
     const codexBin = codexStatus.resolvedBinaryPath || 'codex';
     const codexInstallCmd = isWin
       ? 'irm https://chatgpt.com/codex/install.ps1 | iex'
       : 'curl -fsSL https://chatgpt.com/codex/install.sh | sh';
 
-    const primaryCodexReady = codexStatus.installed && codexAuth.authenticated;
+    const primaryCodexReady =
+      codexStatus.installed && (codexAuth.authenticated || codexStatus.authenticated);
     const primaryCodexInstance: AgentConnectionInstance = {
       instanceId: 'codex-cli',
       driver: 'codex',
@@ -1960,10 +2332,18 @@ Command: ${server.command} ${server.args.join(' ')}
       });
 
     // Claude Agent CLI (`claudeAgent` in T3)
-    const claudeStatus = this.probeProviderStatusSync(
-      'claude-cli',
-      params.cliOverrides['claude-cli']?.binaryPath
+    const claudeProviderCfg = params.providers?.find((p) => p.id === 'claude-cli');
+    const claudeHasKey = Boolean(
+      claudeProviderCfg?.hasApiKey ||
+        claudeProviderCfg?.environmentVars?.some(
+          (v) => v.name === 'ANTHROPIC_API_KEY' && v.value.trim().length > 0
+        )
     );
+    const claudeStatus = this.probeProviderStatusSync('claude-cli', {
+      customBinaryPath: params.cliOverrides['claude-cli']?.binaryPath,
+      homePath: claudeProviderCfg?.homePath,
+      hasApiKey: claudeHasKey,
+    });
     const claudeBin = claudeStatus.resolvedBinaryPath || 'claude';
     const claudeInstallCmd = isWin
       ? 'irm https://claude.ai/install.ps1 | iex'
@@ -1985,23 +2365,24 @@ Command: ${server.command} ${server.args.join(' ')}
           ? 'signIn'
           : 'install',
       headline: claudeReady
-        ? 'Ready to code.'
+        ? `Ready to code · ${claudeStatus.authLabel}.`
         : claudeStatus.installed
-          ? 'Not authenticated'
+          ? 'Not signed in · Connect Claude Pro/Max, Console, or API key.'
           : 'Not found',
       detail: claudeReady
-        ? null
+        ? claudeStatus.authLabel
         : claudeStatus.installed
-          ? 'Run `claude auth login` to connect your Claude subscription.'
+          ? 'Run `claude auth login` (Pro/Max/Ultra), `claude auth login --console`, or add an Anthropic API key.'
           : 'CLI not detected on PATH.',
-      email: null,
-      subscriptionLabel: claudeReady ? 'Claude Code CLI' : null,
+      email: claudeStatus.accountEmail || null,
+      subscriptionLabel: claudeReady ? claudeStatus.authLabel || 'Claude Code CLI' : null,
       version: claudeStatus.version,
       resolvedBinaryPath: claudeStatus.resolvedBinaryPath,
       homePath: path.join(home, '.claude'),
       shadowHomePath: '',
       installCommand: claudeInstallCmd,
       loginCommand: `${claudeBin} auth login`,
+      consoleLoginCommand: `${claudeBin} auth login --console`,
     };
 
     // Antigravity ACP (`antigravity` in T3)
@@ -2090,6 +2471,14 @@ Command: ${server.command} ${server.args.join(' ')}
         // Ignore
       }
       this.activeSetupSessions.delete(params.sessionId);
+      this.activeSetupSessionListeners.delete(params.sessionId);
+    }
+
+    // Also stop any previous setup session running for the same agent instance
+    for (const [sid, listener] of this.activeSetupSessionListeners.entries()) {
+      if (listener.instanceId === params.instance.instanceId && sid !== params.sessionId) {
+        this.stopSetupTerminalSession(sid);
+      }
     }
 
     let output = `$ ${command}\n`;
@@ -2103,6 +2492,7 @@ Command: ${server.command} ${server.args.join(' ')}
       phase: 'running',
       output,
       detectedAuthUrl: null,
+      awaitingCodeInput: false,
     });
 
     const isWin = process.platform === 'win32';
@@ -2126,46 +2516,47 @@ Command: ${server.command} ${server.args.join(' ')}
     });
 
     this.activeSetupSessions.set(params.sessionId, child);
+    this.activeSetupSessionListeners.set(params.sessionId, {
+      instanceId: params.instance.instanceId,
+      driver: params.instance.driver,
+      command,
+      getOutput: () => output,
+      appendOutput: (text: string) => {
+        output += text;
+      },
+      getDetectedAuthUrl: () => detectedAuthUrl,
+      onEvent: params.onEvent,
+    });
 
-    const extractUrl = (text: string) => {
-      const urlMatch = text.match(/https:\/\/[^\s"'<>]+/i);
-      if (urlMatch && urlMatch[0]) {
-        detectedAuthUrl = urlMatch[0];
+    const handleChunk = (chunk: Buffer) => {
+      const str = this.stripAnsiAndControl(chunk.toString('utf8'));
+      output += str;
+      const latestUrl = this.extractDetectedAuthUrl(output);
+      if (latestUrl) {
+        detectedAuthUrl = latestUrl;
       }
+      const awaitingInput = this.isAwaitingTerminalInput(output);
+      const nextPhase: AgentSetupTerminalEvent['phase'] =
+        awaitingInput || Boolean(detectedAuthUrl) ? 'awaiting_input' : 'running';
+
+      params.onEvent({
+        sessionId: params.sessionId,
+        instanceId: params.instance.instanceId,
+        driver: params.instance.driver,
+        command,
+        phase: nextPhase,
+        output,
+        detectedAuthUrl,
+        awaitingCodeInput: awaitingInput,
+      });
     };
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      const str = chunk.toString('utf8');
-      output += str;
-      extractUrl(str);
-      params.onEvent({
-        sessionId: params.sessionId,
-        instanceId: params.instance.instanceId,
-        driver: params.instance.driver,
-        command,
-        phase: 'running',
-        output,
-        detectedAuthUrl,
-      });
-    });
-
-    child.stderr.on('data', (chunk: Buffer) => {
-      const str = chunk.toString('utf8');
-      output += str;
-      extractUrl(str);
-      params.onEvent({
-        sessionId: params.sessionId,
-        instanceId: params.instance.instanceId,
-        driver: params.instance.driver,
-        command,
-        phase: 'running',
-        output,
-        detectedAuthUrl,
-      });
-    });
+    child.stdout.on('data', handleChunk);
+    child.stderr.on('data', handleChunk);
 
     child.on('error', (err) => {
       this.activeSetupSessions.delete(params.sessionId);
+      this.activeSetupSessionListeners.delete(params.sessionId);
       this.invalidateStatusCache();
       output += `\n[Error]: ${err.message}\n`;
       params.onEvent({
@@ -2177,11 +2568,13 @@ Command: ${server.command} ${server.args.join(' ')}
         output,
         exitCode: 1,
         detectedAuthUrl,
+        awaitingCodeInput: false,
       });
     });
 
     child.on('close', (code) => {
       this.activeSetupSessions.delete(params.sessionId);
+      this.activeSetupSessionListeners.delete(params.sessionId);
       this.invalidateStatusCache();
       output += `\n[Process exited with code ${code ?? 0}]\n`;
       params.onEvent({
@@ -2193,8 +2586,41 @@ Command: ${server.command} ${server.args.join(' ')}
         output,
         exitCode: code,
         detectedAuthUrl,
+        awaitingCodeInput: false,
       });
     });
+  }
+
+  /**
+   * Sends interactive user input (such as a pasted OAuth authorization code)
+   * to the stdin of an active setup terminal session.
+   */
+  static sendSetupTerminalInput(sessionId: string, rawInput: string): boolean {
+    const child = this.activeSetupSessions.get(sessionId);
+    const meta = this.activeSetupSessionListeners.get(sessionId);
+    const trimmed = rawInput.trim();
+    if (!child || !child.stdin || child.stdin.destroyed || !trimmed) {
+      return false;
+    }
+    try {
+      child.stdin.write(`${trimmed}\n`, 'utf8');
+      if (meta) {
+        meta.appendOutput(`${trimmed.slice(0, 6)}…\nVerifying authorization code...\n`);
+        meta.onEvent({
+          sessionId,
+          instanceId: meta.instanceId,
+          driver: meta.driver,
+          command: meta.command,
+          phase: 'running',
+          output: meta.getOutput(),
+          detectedAuthUrl: meta.getDetectedAuthUrl(),
+          awaitingCodeInput: false,
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   static stopSetupTerminalSession(sessionId: string): void {
@@ -2207,6 +2633,13 @@ Command: ${server.command} ${server.args.join(' ')}
       }
       this.activeSetupSessions.delete(sessionId);
     }
+    this.activeSetupSessionListeners.delete(sessionId);
     this.invalidateStatusCache();
+  }
+
+  static stopAllSetupTerminalSessions(): void {
+    for (const sessionId of Array.from(this.activeSetupSessions.keys())) {
+      this.stopSetupTerminalSession(sessionId);
+    }
   }
 }

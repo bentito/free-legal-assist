@@ -1525,7 +1525,7 @@ export class LegalDatabase {
       const targetCfg = this.listProviderConfigs().find(
         (p) => p.id === raw.primaryProvider
       );
-      if (!targetCfg?.runtimeStatus?.installed) {
+      if (!targetCfg?.runtimeStatus?.installed || !targetCfg?.hasApiKey) {
         const resolved = this.resolveBestAvailableProvider(raw.primaryProvider);
         if (resolved.providerId !== raw.primaryProvider) {
           const updated: AdversarialConfig = {
@@ -1896,20 +1896,96 @@ export class LegalDatabase {
     return null;
   }
 
+  private resolveConfiguredEnvApiKey(providerId: LLMProviderId): string {
+    const targetId = migrateLegacyDirectProviderId(providerId);
+    const overrides = this.getCliOverrides();
+    const override = overrides[providerId] ?? overrides[targetId];
+    if (!override?.environmentVars || override.environmentVars.length === 0) {
+      return '';
+    }
+    const keyNamesForProvider =
+      targetId === 'claude-cli'
+        ? ['ANTHROPIC_API_KEY', 'ANTHROPI_API_KEY']
+        : targetId === 'codex-cli'
+          ? ['OPENAI_API_KEY']
+          : ['GEMINI_API_KEY', 'GOOGLE_API_KEY'];
+
+    for (const entry of override.environmentVars) {
+      const name = (entry.name || '').trim();
+      const rawVal = (entry.value || '').trim();
+      if (!rawVal) continue;
+      if (
+        keyNamesForProvider.includes(name) ||
+        name.endsWith('_API_KEY')
+      ) {
+        const fallbackName =
+          name === 'ANTHROPI_API_KEY' ? 'ANTHROPIC_API_KEY' : name;
+        const resolved = CliAgentDriverManager.resolveEnvReference(
+          rawVal,
+          fallbackName
+        );
+        if (resolved && resolved.length > 0) {
+          return resolved;
+        }
+      }
+    }
+    return '';
+  }
+
   hasStoredApiKey(providerId: LLMProviderId): boolean {
     const targetId = migrateLegacyDirectProviderId(providerId);
     const row = this.getRawProviderRow(targetId) || this.getRawProviderRow(providerId);
-    if (!row || !row.encrypted_api_key) return false;
-    try {
-      const decrypted = this.encryptor.decrypt(row.encrypted_api_key);
-      return Boolean(decrypted && decrypted.trim().length > 0);
-    } catch {
-      return false;
+    if (row && row.encrypted_api_key) {
+      try {
+        const decrypted = this.encryptor.decrypt(row.encrypted_api_key);
+        const defaultVar =
+          targetId === 'claude-cli'
+            ? 'ANTHROPIC_API_KEY'
+            : targetId === 'codex-cli'
+              ? 'OPENAI_API_KEY'
+              : 'GEMINI_API_KEY';
+        const resolved = CliAgentDriverManager.resolveEnvReference(
+          decrypted,
+          defaultVar
+        );
+        if (resolved && resolved.trim().length > 0) {
+          return true;
+        }
+      } catch {
+        // Check environmentVars below
+      }
     }
+    return this.resolveConfiguredEnvApiKey(providerId).length > 0;
   }
 
   getDecryptedApiKey(providerId: LLMProviderId): string | null {
     const targetId = migrateLegacyDirectProviderId(providerId);
+    const defaultVar =
+      targetId === 'claude-cli' || targetId === 'anthropic'
+        ? 'ANTHROPIC_API_KEY'
+        : targetId === 'codex-cli' || targetId === 'openai'
+          ? 'OPENAI_API_KEY'
+          : 'GEMINI_API_KEY';
+
+    const row = this.getRawProviderRow(targetId) || this.getRawProviderRow(providerId);
+    if (row && row.encrypted_api_key) {
+      try {
+        const decrypted = this.encryptor.decrypt(row.encrypted_api_key);
+        const resolved = CliAgentDriverManager.resolveEnvReference(
+          decrypted,
+          defaultVar
+        );
+        if (resolved) return resolved;
+      } catch {
+        // Fallback to configured environmentVars or process.env
+      }
+    }
+
+    const fromConfiguredEnvVars = this.resolveConfiguredEnvApiKey(providerId);
+    if (fromConfiguredEnvVars) {
+      return fromConfiguredEnvVars;
+    }
+
     const envMap: Record<LLMProviderId, string | undefined> = {
       'agy-acp': process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY,
       'codex-cli': process.env.OPENAI_API_KEY,
@@ -1920,16 +1996,6 @@ export class LegalDatabase {
       openrouter: process.env.OPENROUTER_API_KEY,
       'legal-simulator': 'simulator-built-in-key',
     };
-
-    const row = this.getRawProviderRow(targetId) || this.getRawProviderRow(providerId);
-    if (row && row.encrypted_api_key) {
-      try {
-        const decrypted = this.encryptor.decrypt(row.encrypted_api_key);
-        if (decrypted) return decrypted;
-      } catch {
-        // Fallback to env if decryption fails
-      }
-    }
     return envMap[targetId] ?? envMap[providerId] ?? null;
   }
 
@@ -2095,8 +2161,13 @@ export class LegalDatabase {
             (v) =>
               (v.name === 'OPENAI_API_KEY' ||
                 v.name === 'ANTHROPIC_API_KEY' ||
-                v.name === 'GEMINI_API_KEY') &&
-              v.value.trim().length > 0
+                v.name === 'ANTHROPI_API_KEY' ||
+                v.name === 'GEMINI_API_KEY' ||
+                v.name === 'GOOGLE_API_KEY') &&
+              CliAgentDriverManager.resolveEnvReference(
+                v.value,
+                v.name === 'ANTHROPI_API_KEY' ? 'ANTHROPIC_API_KEY' : v.name
+              ).length > 0
           )
         );
         const runtimeStatus = CliAgentDriverManager.probeProviderStatusSync(

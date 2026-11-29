@@ -60,10 +60,31 @@ export class OnnxPiiClassifier {
 
     // 1. Detect Law Enforcement Officers: e.g. "Trooper Daniel Kelly", "Officer David Chen", "Deputy Sheriff Miller"
     const officerRegex = /\b(?:Trooper|Officer|Deputy|Sheriff|Corporal|Sergeant|Detective|Lieutenant|Sgt\.|Ofc\.|Trp\.)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/g;
+    const rawOfficers: string[] = [];
     let match: RegExpExecArray | null;
     while ((match = officerRegex.exec(text)) !== null) {
-      const fullTitle = match[0];
-      if (!entities.some((e) => e.name === fullTitle)) {
+      const fullTitle = match[0].trim();
+      if (!rawOfficers.includes(fullTitle)) {
+        rawOfficers.push(fullTitle);
+      }
+    }
+    // Prefer full 3-word names (e.g. "Trooper Garrett Cole") over short 2-word forms ("Trooper Cole")
+    const sortedOfficers = [...rawOfficers].sort(
+      (a, b) => b.split(/\s+/).length - a.split(/\s+/).length
+    );
+    for (const fullTitle of sortedOfficers) {
+      const words = fullTitle.split(/\s+/);
+      const lastName = words[words.length - 1];
+      const alreadyCoveredByFullName = entities.some((e) => {
+        if (e.category !== 'OFFICER_NAME') return false;
+        const eWords = e.name.split(/\s+/);
+        return (
+          eWords.length >= 3 &&
+          words.length === 2 &&
+          eWords[eWords.length - 1].toLowerCase() === lastName.toLowerCase()
+        );
+      });
+      if (!alreadyCoveredByFullName && !entities.some((e) => e.name === fullTitle)) {
         entities.push({
           name: fullTitle,
           category: 'OFFICER_NAME',

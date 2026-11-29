@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AgentConnectionInstance,
   AgentOnboardingState,
@@ -9,8 +9,10 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Copy,
   ExternalLink,
   FolderOpen,
+  KeyRound,
   Laptop,
   Loader2,
   Plus,
@@ -39,6 +41,11 @@ interface ConnectAgentsModalProps {
     customCommand?: string;
   }) => Promise<{ sessionId: string }>;
   onStopSetupCommand: (sessionId: string) => Promise<void>;
+  onSendSetupInput?: (
+    sessionId: string,
+    input: string
+  ) => Promise<{ sent: boolean }>;
+  onSaveClaudeApiKey?: (apiKey: string) => Promise<void>;
   onOpenExternalUrl: (url: string) => Promise<void>;
   onSubscribeSetupTerminal: (
     callback: (event: AgentSetupTerminalEvent) => void
@@ -144,6 +151,8 @@ export const ConnectAgentsModal: React.FC<ConnectAgentsModalProps> = ({
   onRemoveCodexAccount,
   onStartSetupCommand,
   onStopSetupCommand,
+  onSendSetupInput,
+  onSaveClaudeApiKey,
   onOpenExternalUrl,
   onSubscribeSetupTerminal,
   onSelectMatter,
@@ -173,8 +182,21 @@ export const ConnectAgentsModal: React.FC<ConnectAgentsModalProps> = ({
     title: string;
   } | null>(null);
   const [terminalLogs, setTerminalLogs] = useState<Record<string, string>>({});
-  const [terminalRunning, setTerminalRunning] = useState<Record<string, boolean>>({});
+  const [terminalPhases, setTerminalPhases] = useState<
+    Record<string, AgentSetupTerminalEvent['phase']>
+  >({});
+  const [terminalAwaitingCode, setTerminalAwaitingCode] = useState<
+    Record<string, boolean>
+  >({});
   const [terminalAuthUrls, setTerminalAuthUrls] = useState<Record<string, string>>({});
+  const [authCodeInput, setAuthCodeInput] = useState('');
+  const [isSubmittingCode, setIsSubmittingCode] = useState(false);
+  const [claudeApiKeyInput, setClaudeApiKeyInput] = useState('');
+  const [isSavingClaudeKey, setIsSavingClaudeKey] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  const refreshRef = useRef(onRefreshConnections);
+  refreshRef.current = onRefreshConnections;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -183,10 +205,14 @@ export const ConnectAgentsModal: React.FC<ConnectAgentsModalProps> = ({
         ...prev,
         [evt.instanceId]: evt.output || prev[evt.instanceId] || '',
       }));
-      const isDone = evt.phase === 'completed' || evt.phase === 'failed';
-      setTerminalRunning((prev) => ({
+      setTerminalPhases((prev) => ({
         ...prev,
-        [evt.instanceId]: !isDone,
+        [evt.instanceId]: evt.phase,
+      }));
+      setTerminalAwaitingCode((prev) => ({
+        ...prev,
+        [evt.instanceId]:
+          Boolean(evt.awaitingCodeInput) || evt.phase === 'awaiting_input',
       }));
       if (evt.detectedAuthUrl) {
         setTerminalAuthUrls((prev) => ({
@@ -194,38 +220,54 @@ export const ConnectAgentsModal: React.FC<ConnectAgentsModalProps> = ({
           [evt.instanceId]: evt.detectedAuthUrl!,
         }));
       }
+      const isDone = evt.phase === 'completed' || evt.phase === 'failed';
       if (isDone) {
-        void onRefreshConnections();
+        void refreshRef.current();
       }
     });
     return () => unsubscribe();
-  }, [isOpen, onSubscribeSetupTerminal, onRefreshConnections]);
+  }, [isOpen, onSubscribeSetupTerminal]);
 
   if (!isOpen) return null;
 
   const handleRunSetupAction = async (
     instance: AgentConnectionInstance,
-    mode: 'install' | 'login'
+    mode: 'install' | 'login' | 'custom',
+    customCommand?: string
   ) => {
     const title =
       mode === 'install'
         ? `Install ${instance.displayName}`
         : instance.driver === 'codex'
           ? `Sign in to ${instance.displayName}`
-          : `Authenticate ${instance.displayName}`;
+          : customCommand?.includes('--console')
+            ? `Authenticate ${instance.displayName} (Console / API Billing)`
+            : `Authenticate ${instance.displayName}`;
 
+    setAuthCodeInput('');
+    setCopiedUrl(false);
     setTerminalLogs((prev) => ({
       ...prev,
       [instance.instanceId]: '',
     }));
-    setTerminalRunning((prev) => ({
+    setTerminalPhases((prev) => ({
       ...prev,
-      [instance.instanceId]: true,
+      [instance.instanceId]: 'running',
     }));
+    setTerminalAwaitingCode((prev) => ({
+      ...prev,
+      [instance.instanceId]: false,
+    }));
+    setTerminalAuthUrls((prev) => {
+      const next = { ...prev };
+      delete next[instance.instanceId];
+      return next;
+    });
 
     const { sessionId } = await onStartSetupCommand({
       instanceId: instance.instanceId,
       mode,
+      customCommand,
     });
 
     setActiveTerminalSession({
@@ -233,6 +275,58 @@ export const ConnectAgentsModal: React.FC<ConnectAgentsModalProps> = ({
       instanceId: instance.instanceId,
       title,
     });
+  };
+
+  const handleSubmitAuthCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = authCodeInput.trim();
+    if (!trimmed || !activeTerminalSession || isSubmittingCode) return;
+
+    // If user pasted an Anthropic API key (sk-ant-...) directly into the code box for Claude, save it as API key
+    if (
+      activeTerminalSession.instanceId === 'claude-cli' &&
+      trimmed.startsWith('sk-ant-') &&
+      onSaveClaudeApiKey
+    ) {
+      setIsSubmittingCode(true);
+      try {
+        await onSaveClaudeApiKey(trimmed);
+        await onStopSetupCommand(activeTerminalSession.sessionId);
+        setActiveTerminalSession(null);
+        setAuthCodeInput('');
+        await onRefreshConnections();
+      } finally {
+        setIsSubmittingCode(false);
+      }
+      return;
+    }
+
+    if (!onSendSetupInput) return;
+    setIsSubmittingCode(true);
+    try {
+      await onSendSetupInput(activeTerminalSession.sessionId, trimmed);
+      setAuthCodeInput('');
+    } finally {
+      setIsSubmittingCode(false);
+    }
+  };
+
+  const handleSaveInlineClaudeKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = claudeApiKeyInput.trim();
+    if (!trimmed || !onSaveClaudeApiKey || isSavingClaudeKey) return;
+    setIsSavingClaudeKey(true);
+    try {
+      await onSaveClaudeApiKey(trimmed);
+      if (activeTerminalSession) {
+        await onStopSetupCommand(activeTerminalSession.sessionId);
+        setActiveTerminalSession(null);
+      }
+      setClaudeApiKeyInput('');
+      await onRefreshConnections();
+    } finally {
+      setIsSavingClaudeKey(false);
+    }
   };
 
   const handleCreateCodexAccount = async (e: React.FormEvent) => {
@@ -249,7 +343,19 @@ export const ConnectAgentsModal: React.FC<ConnectAgentsModalProps> = ({
     }
   };
 
+  const stopActiveSessionIfAny = async () => {
+    if (activeTerminalSession) {
+      try {
+        await onStopSetupCommand(activeTerminalSession.sessionId);
+      } catch {
+        // Ignore cleanup errors
+      }
+      setActiveTerminalSession(null);
+    }
+  };
+
   const handleCloseModal = async () => {
+    await stopActiveSessionIfAny();
     if (!onboarding.completedAt) {
       await onCompleteOnboarding();
     }
@@ -259,11 +365,23 @@ export const ConnectAgentsModal: React.FC<ConnectAgentsModalProps> = ({
   const activeTerminalOutput = activeTerminalSession
     ? terminalLogs[activeTerminalSession.instanceId] || ''
     : '';
-  const isTerminalActiveRunning = activeTerminalSession
-    ? Boolean(terminalRunning[activeTerminalSession.instanceId])
-    : false;
+  const activePhase = activeTerminalSession
+    ? terminalPhases[activeTerminalSession.instanceId] || 'running'
+    : 'completed';
+  const isTerminalActiveRunning =
+    Boolean(activeTerminalSession) &&
+    (activePhase === 'preparing' || activePhase === 'running');
+  const isTerminalAwaitingInput =
+    activeTerminalSession !== null &&
+    (activePhase === 'awaiting_input' ||
+      Boolean(terminalAwaitingCode[activeTerminalSession.instanceId]));
   const activeDetectedUrl = activeTerminalSession
     ? terminalAuthUrls[activeTerminalSession.instanceId]
+    : undefined;
+  const activeInstance = activeTerminalSession
+    ? onboarding.agentInstances.find(
+        (i) => i.instanceId === activeTerminalSession.instanceId
+      )
     : undefined;
 
   return (
@@ -562,27 +680,64 @@ export const ConnectAgentsModal: React.FC<ConnectAgentsModalProps> = ({
                 {/* Inline Setup Terminal Drawer (Replicates T3 Code's `Vt` in `welcome.js`) */}
                 {activeTerminalSession && (
                   <div className="mt-3 rounded-xl border border-neutral-800 bg-neutral-950 p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-xs font-medium text-neutral-200">
                         <Terminal className="size-3.5 text-amber-400" />
                         <span>{activeTerminalSession.title}</span>
                         {isTerminalActiveRunning && (
                           <Loader2 className="size-3.5 animate-spin text-amber-400" />
                         )}
+                        {isTerminalAwaitingInput && (
+                          <span className="rounded-md bg-amber-500/15 border border-amber-500/35 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                            Awaiting sign-in code
+                          </span>
+                        )}
+                        {activePhase === 'completed' && (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 border border-emerald-500/35 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                            <Check className="size-2.5" />
+                            <span>Completed</span>
+                          </span>
+                        )}
+                        {activePhase === 'failed' && (
+                          <span className="rounded-md bg-rose-500/15 border border-rose-500/35 px-1.5 py-0.5 text-[10px] font-medium text-rose-300">
+                            Failed
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-2">
                         {activeDetectedUrl && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onOpenExternalUrl(activeDetectedUrl)
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg bg-amber-500/20 border border-amber-500/40 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/30 transition"
-                          >
-                            <ExternalLink className="size-3" />
-                            <span>Open sign-in page</span>
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenExternalUrl(activeDetectedUrl)
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg bg-amber-500/20 border border-amber-500/40 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/30 transition"
+                            >
+                              <ExternalLink className="size-3" />
+                              <span>Open sign-in page</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await navigator.clipboard.writeText(
+                                    activeDetectedUrl
+                                  );
+                                  setCopiedUrl(true);
+                                  setTimeout(() => setCopiedUrl(false), 2000);
+                                } catch {
+                                  // Ignore clipboard errors
+                                }
+                              }}
+                              title="Copy full OAuth sign-in URL to clipboard"
+                              className="inline-flex items-center gap-1 rounded-lg border border-neutral-800 bg-neutral-900 px-2 py-1 text-[11px] text-neutral-300 hover:bg-neutral-800 hover:text-white transition"
+                            >
+                              <Copy className="size-3" />
+                              <span>{copiedUrl ? 'Copied!' : 'Copy URL'}</span>
+                            </button>
+                          </>
                         )}
                         <button
                           type="button"
@@ -600,10 +755,87 @@ export const ConnectAgentsModal: React.FC<ConnectAgentsModalProps> = ({
                       </div>
                     </div>
 
-                    <pre className="max-h-40 overflow-y-auto rounded-lg bg-black/80 border border-neutral-900 p-2.5 font-mono text-[11px] text-neutral-300 whitespace-pre-wrap select-text">
+                    <pre className="max-h-40 overflow-y-auto rounded-lg bg-black/80 border border-neutral-900 p-2.5 font-mono text-[11px] text-neutral-300 whitespace-pre-wrap break-all select-text">
                       {activeTerminalOutput ||
                         'Launching agent setup command...'}
                     </pre>
+
+                    {/* Interactive OAuth Authorization Code Input (for `Paste code here if prompted >`) */}
+                    {(isTerminalAwaitingInput || isTerminalActiveRunning) && (
+                      <form
+                        onSubmit={handleSubmitAuthCode}
+                        className="flex items-center gap-2 pt-0.5"
+                      >
+                        <input
+                          type="text"
+                          value={authCodeInput}
+                          onChange={(e) => setAuthCodeInput(e.target.value)}
+                          placeholder="Paste authorization code from browser callback here..."
+                          className="flex-1 rounded-lg border border-neutral-800 bg-[#141418] px-2.5 py-1.5 font-mono text-xs text-neutral-100 placeholder-neutral-500 focus:border-amber-500/60 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!authCodeInput.trim() || isSubmittingCode}
+                          className="rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-neutral-950 hover:bg-neutral-200 disabled:opacity-40 transition shrink-0"
+                        >
+                          Submit Code
+                        </button>
+                      </form>
+                    )}
+
+                    {/* Claude-specific alternative login options when user has Console billing or API key instead of Claude Pro/Max/Ultra */}
+                    {activeInstance?.driver === 'claudeAgent' && (
+                      <div className="rounded-lg border border-neutral-800/90 bg-neutral-900/60 p-2.5 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] text-neutral-400">
+                            Claude.ai OAuth requires a Pro, Max, or Ultra subscription. Using Anthropic Console or an API key instead?
+                          </span>
+                          {activeInstance.consoleLoginCommand && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleRunSetupAction(
+                                  activeInstance,
+                                  'custom',
+                                  activeInstance.consoleLoginCommand
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:bg-neutral-700 transition shrink-0"
+                            >
+                              <Terminal className="size-3" />
+                              <span>Console Billing Sign-in (--console)</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {onSaveClaudeApiKey && (
+                          <form
+                            onSubmit={handleSaveInlineClaudeKey}
+                            className="flex items-center gap-2"
+                          >
+                            <KeyRound className="size-3.5 text-neutral-500 shrink-0" />
+                            <input
+                              type="password"
+                              value={claudeApiKeyInput}
+                              onChange={(e) =>
+                                setClaudeApiKeyInput(e.target.value)
+                              }
+                              placeholder="Or paste ANTHROPIC_API_KEY (sk-ant-...)"
+                              className="flex-1 rounded-lg border border-neutral-800 bg-[#141418] px-2.5 py-1 font-mono text-xs text-neutral-100 placeholder-neutral-500 focus:border-neutral-600 focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              disabled={
+                                !claudeApiKeyInput.trim() || isSavingClaudeKey
+                              }
+                              className="rounded-lg border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-100 hover:bg-neutral-700 disabled:opacity-40 transition shrink-0"
+                            >
+                              Save API Key
+                            </button>
+                          </form>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -624,6 +856,7 @@ export const ConnectAgentsModal: React.FC<ConnectAgentsModalProps> = ({
                 <button
                   type="button"
                   onClick={async () => {
+                    await stopActiveSessionIfAny();
                     await onCompleteOnboarding();
                     onClose();
                   }}

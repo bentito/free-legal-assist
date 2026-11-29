@@ -68,11 +68,28 @@ describe('Phase 2 Item 7: LocalPrivacyModelRouter, PiiScrubberVault & RoutingDeb
       expect(scrubbedText).toContain('13 V.S.A. § 7554');
       expect(scrubbedText).toContain('[DEF-DEP-0018]');
 
-      // Verify audit metrics
+      // Verify audit metrics & attorney-readable local redaction entries
       expect(audit.entitiesDetectedCount).toBeGreaterThanOrEqual(2);
       expect(audit.tokensMasked).toContain('[CLIENT_DEFENDANT_1]');
       expect(audit.tokensMasked).toContain('[DOCKET_ID_1]');
       expect(audit.rehydrationSuccessful).toBe(true);
+      expect(audit.redactedEntries).toBeDefined();
+      expect(
+        audit.redactedEntries?.some(
+          (e) =>
+            e.placeholder === '[CLIENT_DEFENDANT_1]' &&
+            e.localValue === 'Marcus Thorne' &&
+            e.categoryLabel === 'Client / Party Name'
+        )
+      ).toBe(true);
+      expect(
+        audit.redactedEntries?.some(
+          (e) =>
+            e.placeholder === '[DOCKET_ID_1]' &&
+            e.localValue === '26-CR-04118' &&
+            e.categoryLabel === 'Docket / Case Number'
+        )
+      ).toBe(true);
 
       // Test Reversible Re-Hydration
       const rehydrated = vault.rehydrate(scrubbedText);

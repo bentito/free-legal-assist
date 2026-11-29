@@ -1,5 +1,6 @@
 appId: com.lexharness.desktop
 productName: LexHarness
+afterPack: build/afterPack.cjs
 directories:
   output: release
   buildResources: build

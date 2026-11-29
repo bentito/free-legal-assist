@@ -96,6 +96,11 @@ export class MultiLLMClient {
           baseCli === 'claude-cli' || baseCli === 'agy-acp'
             ? MultiLLMClient.normalizeAnthropicModelId(req.model)
             : req.model;
+        const storedCliApiKey =
+          this.db.getDecryptedApiKey(targetProvider) ||
+          this.db.getDecryptedApiKey(req.provider) ||
+          this.db.getDecryptedApiKey(baseCli) ||
+          undefined;
         try {
           const cliText = await CliAgentDriverManager.runCliTurn({
             providerId: baseCli,
@@ -105,6 +110,10 @@ export class MultiLLMClient {
             binaryPath: overrides?.binaryPath,
             customArgs: overrides?.customArgs,
             reasoningEffort: overrides?.reasoningEffort || 'medium',
+            apiKey: storedCliApiKey,
+            homePath: overrides?.homePath,
+            shadowHomePath: overrides?.shadowHomePath,
+            environmentVars: overrides?.environmentVars,
           });
           return {
             text: cliText,
@@ -113,9 +122,15 @@ export class MultiLLMClient {
             modelUsed: effectiveCliModel,
           };
         } catch (err) {
-          throw new Error(
-            `[${targetProvider.toUpperCase()} Agent Error (${effectiveCliModel})]: ${(err as Error).message}`
-          );
+          const errMessage = (err as Error).message || '';
+          const canFallbackToStoredKey =
+            Boolean(storedCliApiKey && storedCliApiKey.trim().length > 0) &&
+            /not logged in|please run \/login|unauthenticated/i.test(errMessage);
+          if (!canFallbackToStoredKey) {
+            throw new Error(
+              `[${targetProvider.toUpperCase()} Agent Error (${effectiveCliModel})]: ${errMessage}`
+            );
+          }
         }
       }
     }

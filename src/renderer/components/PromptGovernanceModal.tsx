@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AdversarialConfig,
+  AgentSetupTerminalEvent,
   AncillaryCheckerRole,
   AncillaryModelRegistryState,
   AntigravityAuthMethod,
@@ -25,11 +26,13 @@ import {
   Check,
   CheckCircle2,
   Compass,
+  Copy,
   Cpu,
   Download,
   ExternalLink,
   Eye,
   KeyRound,
+  Loader2,
   Lock,
   Plus,
   RefreshCw,
@@ -41,6 +44,7 @@ import {
   ShieldCheck,
   Sliders,
   Star,
+  Terminal,
   Trash2,
   UserCheck,
   Wrench,
@@ -214,6 +218,20 @@ interface PromptGovernanceModalProps {
   onSaveCustomMcpServer?: (server: CustomLegalMcpServer) => Promise<void>;
   onDeleteCustomMcpServer?: (serverId: string) => Promise<void>;
   onOpenExternalUrl?: (url: string) => Promise<void>;
+  onStartSetupCommand?: (payload: {
+    instanceId: string;
+    mode: 'install' | 'login' | 'custom';
+    customCommand?: string;
+  }) => Promise<{ sessionId: string }>;
+  onStopSetupCommand?: (sessionId: string) => Promise<void>;
+  onSendSetupInput?: (
+    sessionId: string,
+    input: string
+  ) => Promise<{ sent: boolean }>;
+  onSubscribeSetupTerminal?: (
+    callback: (event: AgentSetupTerminalEvent) => void
+  ) => () => void;
+  onRefreshAgentConnections?: () => Promise<void>;
   onSavePrivacyRoutingSettings?: (updated: Partial<PrivacyRoutingSettings>) => Promise<void>;
   onExportRoutingLogs?: () => Promise<void>;
   onClearRoutingLogs?: () => Promise<void>;
@@ -258,6 +276,11 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
   onSaveCustomMcpServer,
   onDeleteCustomMcpServer,
   onOpenExternalUrl,
+  onStartSetupCommand,
+  onStopSetupCommand,
+  onSendSetupInput,
+  onSubscribeSetupTerminal,
+  onRefreshAgentConnections,
   privacyRoutingSettings,
   onSavePrivacyRoutingSettings,
   onExportRoutingLogs,
@@ -389,6 +412,65 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
   const [gcpLocationInputs, setGcpLocationInputs] = useState<Record<string, string>>(
     Object.fromEntries(providers.map((p) => [p.id, p.gcpLocation || '']))
   );
+  const [envVarsInputs, setEnvVarsInputs] = useState<
+    Record<string, ProviderEnvironmentVariable[]>
+  >(
+    Object.fromEntries(
+      providers.map((p) => [p.id, p.environmentVars ?? []])
+    )
+  );
+
+  // Inline Setup & Auth Terminal Drawer state inside Main Settings -> Agent Setup & Providers
+  const [activeTerminalSession, setActiveTerminalSession] = useState<{
+    sessionId: string;
+    instanceId: string;
+    title: string;
+  } | null>(null);
+  const [terminalLogs, setTerminalLogs] = useState<Record<string, string>>({});
+  const [terminalPhases, setTerminalPhases] = useState<
+    Record<string, AgentSetupTerminalEvent['phase']>
+  >({});
+  const [terminalAwaitingCode, setTerminalAwaitingCode] = useState<
+    Record<string, boolean>
+  >({});
+  const [terminalAuthUrls, setTerminalAuthUrls] = useState<
+    Record<string, string>
+  >({});
+  const [authCodeInput, setAuthCodeInput] = useState('');
+  const [isSubmittingCode, setIsSubmittingCode] = useState(false);
+  const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+
+  const refreshAgentsRef = useRef(onRefreshAgentConnections);
+  refreshAgentsRef.current = onRefreshAgentConnections;
+
+  useEffect(() => {
+    if (!isOpen || !onSubscribeSetupTerminal) return;
+    const unsubscribe = onSubscribeSetupTerminal((evt) => {
+      setTerminalLogs((prev) => ({
+        ...prev,
+        [evt.instanceId]: evt.output || prev[evt.instanceId] || '',
+      }));
+      setTerminalPhases((prev) => ({
+        ...prev,
+        [evt.instanceId]: evt.phase,
+      }));
+      setTerminalAwaitingCode((prev) => ({
+        ...prev,
+        [evt.instanceId]:
+          Boolean(evt.awaitingCodeInput) || evt.phase === 'awaiting_input',
+      }));
+      if (evt.detectedAuthUrl) {
+        setTerminalAuthUrls((prev) => ({
+          ...prev,
+          [evt.instanceId]: evt.detectedAuthUrl!,
+        }));
+      }
+      if (evt.phase === 'completed' || evt.phase === 'failed') {
+        void refreshAgentsRef.current?.();
+      }
+    });
+    return () => unsubscribe();
+  }, [isOpen, onSubscribeSetupTerminal]);
 
   useEffect(() => {
     setDisplayNameInputs(
@@ -424,6 +506,11 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
     );
     setGcpLocationInputs(
       Object.fromEntries(providers.map((p) => [p.id, p.gcpLocation || '']))
+    );
+    setEnvVarsInputs(
+      Object.fromEntries(
+        providers.map((p) => [p.id, p.environmentVars ?? []])
+      )
     );
   }, [providers]);
 
@@ -1116,7 +1203,10 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                     </div>
 
                     {/* Main T3 Code Master-Detail Providers Box (Exact match to image.png) */}
-                    <div className="rounded-xl border border-neutral-800/90 bg-[#0d0d10] overflow-hidden grid grid-cols-1 lg:grid-cols-[17.5rem_minmax(0,1fr)] min-h-[31rem]">
+                    <div
+                      id="tour-connect-agents-list"
+                      className="rounded-xl border border-neutral-800/90 bg-[#0d0d10] overflow-hidden grid grid-cols-1 lg:grid-cols-[17.5rem_minmax(0,1fr)] min-h-[31rem]"
+                    >
                       {/* Left Column: Provider Instances List + `+ Add provider` */}
                       <div className="border-b lg:border-b-0 lg:border-r border-neutral-800/80 bg-[#111115]/60 flex flex-col justify-between">
                         <div className="divide-y divide-neutral-800/70">
@@ -1388,10 +1478,55 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                                       Enable {selectedAgent.name}
                                     </button>
                                   )}
-                                  {isSelectedCliAgent && onOpenConnectAgents && (
+                                  {isSelectedCliAgent && (
                                     <button
                                       type="button"
-                                      onClick={onOpenConnectAgents}
+                                      onClick={async () => {
+                                        const mode: 'install' | 'login' =
+                                          selectedAgent.runtimeStatus?.installed
+                                            ? 'login'
+                                            : 'install';
+                                        if (onStartSetupCommand) {
+                                          const title =
+                                            mode === 'install'
+                                              ? `Install ${selectedAgent.name}`
+                                              : selectedAgent.driverKind ===
+                                                  'codex-cli'
+                                                ? `Sign in to ${selectedAgent.name}`
+                                                : `Authenticate ${selectedAgent.name}`;
+                                          setAuthCodeInput('');
+                                          setCopiedAuthUrl(false);
+                                          setTerminalLogs((prev) => ({
+                                            ...prev,
+                                            [selectedAgent.id]: '',
+                                          }));
+                                          setTerminalPhases((prev) => ({
+                                            ...prev,
+                                            [selectedAgent.id]: 'running',
+                                          }));
+                                          setTerminalAwaitingCode((prev) => ({
+                                            ...prev,
+                                            [selectedAgent.id]: false,
+                                          }));
+                                          setTerminalAuthUrls((prev) => {
+                                            const next = { ...prev };
+                                            delete next[selectedAgent.id];
+                                            return next;
+                                          });
+                                          const { sessionId } =
+                                            await onStartSetupCommand({
+                                              instanceId: selectedAgent.id,
+                                              mode,
+                                            });
+                                          setActiveTerminalSession({
+                                            sessionId,
+                                            instanceId: selectedAgent.id,
+                                            title,
+                                          });
+                                        } else if (onOpenConnectAgents) {
+                                          onOpenConnectAgents();
+                                        }
+                                      }}
                                       className="px-3 py-1.5 rounded-lg border border-neutral-700 bg-neutral-900 hover:bg-neutral-800 text-xs font-medium text-neutral-200 transition"
                                     >
                                       {selectedAgent.hasApiKey
@@ -1403,6 +1538,219 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                                   )}
                                 </div>
                               </div>
+
+                              {/* Inline Setup & Auth Terminal Drawer inside Main Settings */}
+                              {activeTerminalSession &&
+                                activeTerminalSession.instanceId ===
+                                  selectedAgent.id && (
+                                  <div className="mt-2 rounded-xl border border-neutral-800 bg-neutral-950 p-3.5 space-y-2.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="flex items-center gap-2 text-xs font-medium text-neutral-200">
+                                        <Terminal className="w-3.5 h-3.5 text-amber-400" />
+                                        <span>
+                                          {activeTerminalSession.title}
+                                        </span>
+                                        {(terminalPhases[selectedAgent.id] ===
+                                          'preparing' ||
+                                          terminalPhases[selectedAgent.id] ===
+                                            'running') && (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                                        )}
+                                        {(terminalPhases[selectedAgent.id] ===
+                                          'awaiting_input' ||
+                                          terminalAwaitingCode[
+                                            selectedAgent.id
+                                          ]) && (
+                                          <span className="rounded-md bg-amber-500/15 border border-amber-500/35 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                                            Awaiting sign-in code
+                                          </span>
+                                        )}
+                                        {terminalPhases[selectedAgent.id] ===
+                                          'completed' && (
+                                          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 border border-emerald-500/35 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                                            <Check className="w-2.5 h-2.5" />
+                                            <span>Completed</span>
+                                          </span>
+                                        )}
+                                        {terminalPhases[selectedAgent.id] ===
+                                          'failed' && (
+                                          <span className="rounded-md bg-rose-500/15 border border-rose-500/35 px-1.5 py-0.5 text-[10px] font-medium text-rose-300">
+                                            Failed
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <div className="flex items-center gap-2">
+                                        {terminalAuthUrls[selectedAgent.id] && (
+                                          <>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                onOpenExternalUrl?.(
+                                                  terminalAuthUrls[
+                                                    selectedAgent.id
+                                                  ]
+                                                )
+                                              }
+                                              className="inline-flex items-center gap-1 rounded-lg bg-amber-500/20 border border-amber-500/40 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/30 transition"
+                                            >
+                                              <ExternalLink className="w-3 h-3" />
+                                              <span>Open sign-in page</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={async () => {
+                                                try {
+                                                  await navigator.clipboard.writeText(
+                                                    terminalAuthUrls[
+                                                      selectedAgent.id
+                                                    ]
+                                                  );
+                                                  setCopiedAuthUrl(true);
+                                                  setTimeout(
+                                                    () =>
+                                                      setCopiedAuthUrl(false),
+                                                    2000
+                                                  );
+                                                } catch {
+                                                  // ignore
+                                                }
+                                              }}
+                                              className="inline-flex items-center gap-1 rounded-lg border border-neutral-800 bg-neutral-900 px-2 py-1 text-[11px] text-neutral-300 hover:bg-neutral-800 hover:text-white transition"
+                                            >
+                                              <Copy className="w-3 h-3" />
+                                              <span>
+                                                {copiedAuthUrl
+                                                  ? 'Copied!'
+                                                  : 'Copy URL'}
+                                              </span>
+                                            </button>
+                                          </>
+                                        )}
+                                        {selectedAgent.driverKind ===
+                                          'claude-agent-cli' &&
+                                          onStartSetupCommand && (
+                                            <button
+                                              type="button"
+                                              onClick={async () => {
+                                                const bin =
+                                                  selectedAgent.runtimeStatus
+                                                    ?.resolvedBinaryPath ||
+                                                  'claude';
+                                                const { sessionId } =
+                                                  await onStartSetupCommand({
+                                                    instanceId:
+                                                      selectedAgent.id,
+                                                    mode: 'custom',
+                                                    customCommand: `${bin} auth login --console`,
+                                                  });
+                                                setActiveTerminalSession({
+                                                  sessionId,
+                                                  instanceId: selectedAgent.id,
+                                                  title: `Authenticate ${selectedAgent.name} (Console / API Billing)`,
+                                                });
+                                              }}
+                                              className="inline-flex items-center gap-1 rounded-lg border border-neutral-700 bg-neutral-800 px-2 py-1 text-[11px] font-medium text-neutral-200 hover:bg-neutral-700 transition"
+                                            >
+                                              <Terminal className="w-3 h-3" />
+                                              <span>Console (--console)</span>
+                                            </button>
+                                          )}
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            await onStopSetupCommand?.(
+                                              activeTerminalSession.sessionId
+                                            );
+                                            setActiveTerminalSession(null);
+                                            await onRefreshAgentConnections?.();
+                                          }}
+                                          className="rounded-lg border border-neutral-800 px-2 py-1 text-[11px] text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200 transition"
+                                        >
+                                          Done
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    <pre className="max-h-40 overflow-y-auto rounded-lg bg-black/80 border border-neutral-900 p-2.5 font-mono text-[11px] text-neutral-300 whitespace-pre-wrap break-all select-text">
+                                      {terminalLogs[selectedAgent.id] ||
+                                        'Launching agent setup command...'}
+                                    </pre>
+
+                                    {(terminalPhases[selectedAgent.id] ===
+                                      'awaiting_input' ||
+                                      terminalPhases[selectedAgent.id] ===
+                                        'running' ||
+                                      terminalAwaitingCode[
+                                        selectedAgent.id
+                                      ]) && (
+                                      <form
+                                        onSubmit={async (e) => {
+                                          e.preventDefault();
+                                          const trimmed = authCodeInput.trim();
+                                          if (
+                                            !trimmed ||
+                                            isSubmittingCode ||
+                                            !activeTerminalSession
+                                          ) {
+                                            return;
+                                          }
+                                          setIsSubmittingCode(true);
+                                          try {
+                                            if (
+                                              selectedAgent.driverKind ===
+                                                'claude-agent-cli' &&
+                                              (trimmed.startsWith('sk-ant-') ||
+                                                trimmed.startsWith('$'))
+                                            ) {
+                                              await commitSelectedField(
+                                                {
+                                                  providerId: selectedAgent.id,
+                                                  apiKey: trimmed,
+                                                },
+                                                `Saved API key for ${selectedAgent.name}`
+                                              );
+                                              await onStopSetupCommand?.(
+                                                activeTerminalSession.sessionId
+                                              );
+                                              setActiveTerminalSession(null);
+                                              setAuthCodeInput('');
+                                              return;
+                                            }
+                                            await onSendSetupInput?.(
+                                              activeTerminalSession.sessionId,
+                                              trimmed
+                                            );
+                                            setAuthCodeInput('');
+                                          } finally {
+                                            setIsSubmittingCode(false);
+                                          }
+                                        }}
+                                        className="flex items-center gap-2 pt-0.5"
+                                      >
+                                        <input
+                                          type="text"
+                                          value={authCodeInput}
+                                          onChange={(e) =>
+                                            setAuthCodeInput(e.target.value)
+                                          }
+                                          placeholder="Paste OAuth authorization code from browser (or $ANTHROPIC_API_KEY)..."
+                                          className="flex-1 rounded-lg border border-neutral-800 bg-[#141418] px-2.5 py-1.5 font-mono text-xs text-neutral-100 placeholder-neutral-500 focus:border-amber-500/60 focus:outline-none"
+                                        />
+                                        <button
+                                          type="submit"
+                                          disabled={
+                                            !authCodeInput.trim() ||
+                                            isSubmittingCode
+                                          }
+                                          className="rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-neutral-950 hover:bg-neutral-200 disabled:opacity-40 transition shrink-0"
+                                        >
+                                          Submit Code
+                                        </button>
+                                      </form>
+                                    )}
+                                  </div>
+                                )}
 
                               {/* Flagged Setup / Config Problems Banner */}
                               {selectedAgent.enabled &&
@@ -1735,6 +2083,57 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                                           }
                                           placeholder="claude"
                                           className="w-full px-3 py-1.5 rounded-lg bg-[#141418] border border-neutral-800 text-xs font-mono text-neutral-100 focus:outline-none focus:border-neutral-600"
+                                        />
+                                      </div>
+                                    </div>
+
+                                    <div className="pt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                      <div className="min-w-0 flex-1">
+                                        <label className="block text-xs font-medium text-neutral-100">
+                                          API key
+                                        </label>
+                                        <p className="text-xs text-neutral-400 mt-0.5">
+                                          Anthropic API key or shell env reference (e.g. `$ANTHROPIC_API_KEY`). Used when signing in without a Claude Pro/Max/Ultra subscription.
+                                        </p>
+                                      </div>
+                                      <div className="w-full sm:w-60 shrink-0">
+                                        <input
+                                          type="text"
+                                          value={
+                                            apiKeyInputs[selectedAgent.id] ?? ''
+                                          }
+                                          onChange={(e) =>
+                                            setApiKeyInputs((prev) => ({
+                                              ...prev,
+                                              [selectedAgent.id]: e.target.value,
+                                            }))
+                                          }
+                                          onBlur={async () => {
+                                            const val = (
+                                              apiKeyInputs[selectedAgent.id] ??
+                                              ''
+                                            ).trim();
+                                            if (val) {
+                                              await commitSelectedField(
+                                                {
+                                                  providerId: selectedAgent.id,
+                                                  apiKey: val,
+                                                },
+                                                `Saved API key for ${selectedAgent.name}`
+                                              );
+                                            }
+                                          }}
+                                          onKeyDown={async (e) => {
+                                            if (e.key === 'Enter') {
+                                              e.currentTarget.blur();
+                                            }
+                                          }}
+                                          placeholder={
+                                            selectedAgent.hasApiKey
+                                              ? 'Configured ($ANTHROPIC_API_KEY or key)'
+                                              : 'e.g. $ANTHROPIC_API_KEY or sk-ant-...'
+                                          }
+                                          className="w-full px-3 py-1.5 rounded-lg bg-[#141418] border border-neutral-800 text-xs font-mono text-neutral-100 placeholder-neutral-500 focus:outline-none focus:border-neutral-600"
                                         />
                                       </div>
                                     </div>
@@ -2159,7 +2558,9 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                                   type="button"
                                   onClick={async () => {
                                     const currentVars =
-                                      selectedAgent.environmentVars ?? [];
+                                      envVarsInputs[selectedAgent.id] ??
+                                      selectedAgent.environmentVars ??
+                                      [];
                                     const defaultKeyName =
                                       selectedAgent.driverKind === 'codex-cli'
                                         ? 'OPENAI_API_KEY'
@@ -2167,22 +2568,33 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                                             'claude-agent-cli'
                                           ? 'ANTHROPIC_API_KEY'
                                           : 'GEMINI_API_KEY';
-                                    const nextName = currentVars.some(
+                                    const isFirstDefaultKey = !currentVars.some(
                                       (v) => v.name === defaultKeyName
-                                    )
-                                      ? `CUSTOM_VAR_${currentVars.length + 1}`
-                                      : defaultKeyName;
-                                    await commitSelectedField({
-                                      providerId: selectedAgent.id,
-                                      environmentVars: [
-                                        ...currentVars,
-                                        {
-                                          name: nextName,
-                                          value: '',
-                                          sensitive: true,
-                                        },
-                                      ],
-                                    });
+                                    );
+                                    const nextName = isFirstDefaultKey
+                                      ? defaultKeyName
+                                      : `CUSTOM_VAR_${currentVars.length + 1}`;
+                                    const nextVars: ProviderEnvironmentVariable[] = [
+                                      ...currentVars,
+                                      {
+                                        name: nextName,
+                                        value: isFirstDefaultKey
+                                          ? `$${defaultKeyName}`
+                                          : '',
+                                        sensitive: false,
+                                      },
+                                    ];
+                                    setEnvVarsInputs((prev) => ({
+                                      ...prev,
+                                      [selectedAgent.id]: nextVars,
+                                    }));
+                                    await commitSelectedField(
+                                      {
+                                        providerId: selectedAgent.id,
+                                        environmentVars: nextVars,
+                                      },
+                                      `Added environment variable ${nextName}`
+                                    );
                                   }}
                                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-700 bg-neutral-900 hover:bg-neutral-800 text-xs font-medium text-neutral-200 transition shrink-0"
                                 >
@@ -2191,82 +2603,132 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                                 </button>
                               </div>
 
-                              {(selectedAgent.environmentVars?.length ?? 0) >
-                                0 && (
+                              {((
+                                envVarsInputs[selectedAgent.id] ??
+                                selectedAgent.environmentVars
+                              )?.length ?? 0) > 0 && (
                                 <div className="space-y-2 pt-1">
-                                  {selectedAgent.environmentVars!.map(
-                                    (envVar, idx) => (
-                                      <div
-                                        key={idx}
-                                        className="flex items-center gap-2 p-2 rounded-lg border border-neutral-800 bg-[#141418]"
-                                      >
-                                        <input
-                                          type="text"
-                                          value={envVar.name}
-                                          onChange={async (e) => {
-                                            const next = [
-                                              ...(selectedAgent.environmentVars ??
-                                                []),
-                                            ];
-                                            next[idx] = {
-                                              ...next[idx],
-                                              name: e.target.value,
-                                            };
-                                            await commitSelectedField({
-                                              providerId: selectedAgent.id,
-                                              environmentVars: next,
-                                            });
-                                          }}
-                                          placeholder="VARIABLE_NAME"
-                                          className="w-40 px-2.5 py-1 rounded bg-neutral-950 border border-neutral-800 text-xs font-mono text-neutral-100"
-                                        />
-                                        <input
-                                          type={
-                                            envVar.sensitive
-                                              ? 'password'
-                                              : 'text'
-                                          }
-                                          value={envVar.value}
-                                          onChange={async (e) => {
-                                            const next = [
-                                              ...(selectedAgent.environmentVars ??
-                                                []),
-                                            ];
-                                            next[idx] = {
-                                              ...next[idx],
-                                              value: e.target.value,
-                                            };
-                                            await commitSelectedField({
-                                              providerId: selectedAgent.id,
-                                              environmentVars: next,
-                                            });
-                                          }}
-                                          placeholder="value"
-                                          className="flex-1 px-2.5 py-1 rounded bg-neutral-950 border border-neutral-800 text-xs font-mono text-neutral-100"
-                                        />
-                                        <button
-                                          type="button"
-                                          title="Remove variable"
-                                          onClick={async () => {
-                                            const next = (
+                                  {(
+                                    envVarsInputs[selectedAgent.id] ??
+                                    selectedAgent.environmentVars ??
+                                    []
+                                  ).map((envVar, idx) => (
+                                    <div
+                                      key={idx}
+                                      className="flex items-center gap-2 p-2 rounded-lg border border-neutral-800 bg-[#141418]"
+                                    >
+                                      <input
+                                        type="text"
+                                        value={envVar.name}
+                                        onChange={(e) => {
+                                          const current = [
+                                            ...(envVarsInputs[
+                                              selectedAgent.id
+                                            ] ??
                                               selectedAgent.environmentVars ??
-                                              []
-                                            ).filter((_, i) => i !== idx);
-                                            await commitSelectedField(
-                                              {
-                                                providerId: selectedAgent.id,
-                                                environmentVars: next,
-                                              },
-                                              'Removed environment variable'
-                                            );
-                                          }}
-                                          className="p-1 rounded text-neutral-400 hover:text-rose-400 hover:bg-neutral-800 transition"
-                                        >
-                                          <X className="w-3.5 h-3.5" />
-                                        </button>
-                                      </div>
-                                    )
-                                  )}
+                                              []),
+                                          ];
+                                          current[idx] = {
+                                            ...current[idx],
+                                            name: e.target.value,
+                                          };
+                                          setEnvVarsInputs((prev) => ({
+                                            ...prev,
+                                            [selectedAgent.id]: current,
+                                          }));
+                                        }}
+                                        onBlur={async () => {
+                                          const current =
+                                            envVarsInputs[selectedAgent.id] ??
+                                            selectedAgent.environmentVars ??
+                                            [];
+                                          await commitSelectedField(
+                                            {
+                                              providerId: selectedAgent.id,
+                                              environmentVars: current,
+                                            },
+                                            'Saved environment variable'
+                                          );
+                                        }}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.currentTarget.blur();
+                                          }
+                                        }}
+                                        placeholder="VARIABLE_NAME"
+                                        className="w-44 px-2.5 py-1 rounded bg-neutral-950 border border-neutral-800 text-xs font-mono text-neutral-100 focus:outline-none focus:border-amber-500/60"
+                                      />
+                                      <input
+                                        type="text"
+                                        value={envVar.value}
+                                        onChange={(e) => {
+                                          const current = [
+                                            ...(envVarsInputs[
+                                              selectedAgent.id
+                                            ] ??
+                                              selectedAgent.environmentVars ??
+                                              []),
+                                          ];
+                                          current[idx] = {
+                                            ...current[idx],
+                                            value: e.target.value,
+                                            sensitive: false,
+                                          };
+                                          setEnvVarsInputs((prev) => ({
+                                            ...prev,
+                                            [selectedAgent.id]: current,
+                                          }));
+                                        }}
+                                        onBlur={async () => {
+                                          const current =
+                                            envVarsInputs[selectedAgent.id] ??
+                                            selectedAgent.environmentVars ??
+                                            [];
+                                          await commitSelectedField(
+                                            {
+                                              providerId: selectedAgent.id,
+                                              environmentVars: current,
+                                            },
+                                            `Saved ${
+                                              current[idx]?.name || 'variable'
+                                            }`
+                                          );
+                                        }}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.currentTarget.blur();
+                                          }
+                                        }}
+                                        placeholder="value or $ANTHROPIC_API_KEY"
+                                        className="flex-1 px-2.5 py-1 rounded bg-neutral-950 border border-neutral-800 text-xs font-mono text-neutral-100 focus:outline-none focus:border-amber-500/60"
+                                      />
+                                      <button
+                                        type="button"
+                                        title="Remove variable"
+                                        onClick={async () => {
+                                          const next = (
+                                            envVarsInputs[selectedAgent.id] ??
+                                            selectedAgent.environmentVars ??
+                                            []
+                                          ).filter((_, i) => i !== idx);
+                                          setEnvVarsInputs((prev) => ({
+                                            ...prev,
+                                            [selectedAgent.id]: next,
+                                          }));
+                                          await commitSelectedField(
+                                            {
+                                              providerId: selectedAgent.id,
+                                              environmentVars: next,
+                                            },
+                                            'Removed environment variable'
+                                          );
+                                        }}
+                                        className="p-1 rounded text-neutral-400 hover:text-rose-400 hover:bg-neutral-800 transition"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  ))}
                                 </div>
                               )}
                             </div>
