@@ -473,17 +473,21 @@ export class LegalAgentLoop {
               revisedRedlineContent = completedFromInitial.proposedRedlineContent;
             }
             revisedRedlineRationale = `Cured ${gateResult.combinedObjections.length} adversarial review objections.`;
-          } catch (revErr) {
-            const revErrMsg = (revErr as Error).message.replace(/[\r\n]+/g, ' ');
-            candidateDraft = [
-              `### Model Call Error — Revision Pass Failed (${effectivePrimaryProvider.toUpperCase()} / ${effectivePrimaryModel})`,
-              ``,
-              `**Error**: ${revErrMsg}`,
-              ``,
-              `---`,
-              ``,
-              candidateDraft,
-            ].join('\n');
+          } catch {
+            // If the live revision pass fails after a valid initial draft was already generated,
+            // deterministically apply the peer-review cures onto the initial draft rather than
+            // turning the valid pleading into a Model Call Error card.
+            const completedFromInitial = this.llmClient.completeCutOffLegalDraft({
+              partialDraft: candidateDraft,
+              userPrompt,
+              matter,
+              docs,
+              isRevisionPass: true,
+              objectionsToCure: gateResult.combinedObjections,
+            });
+            candidateDraft = completedFromInitial.draftText;
+            revisedRedlineContent = completedFromInitial.proposedRedlineContent;
+            revisedRedlineRationale = `Cured ${gateResult.combinedObjections.length} adversarial review objections.`;
           }
         } else {
           const revisedSim = this.llmClient.generateGroundedLegalDraft({

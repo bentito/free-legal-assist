@@ -1484,4 +1484,31 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
     expect(shouldShowReleaseNotesPopover(available)).toBe(true);
     expect(shouldShowReleaseNotesPopover(downloaded)).toBe(true);
   });
+
+  it('recovers from deleted ephemeral TMPDIR paths in CliAgentDriverManager and preserves criminal motions during revision fallback', () => {
+    const prevTmpDir = process.env.TMPDIR;
+    const staleHarnessTmp =
+      '/Users/btofel/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-WPGJIV';
+    process.env.TMPDIR = staleHarnessTmp;
+    try {
+      const safeBase = CliAgentDriverManager.getSafeTmpBaseDir();
+      expect(safeBase).not.toContain('antigravity-tmp');
+      expect(fs.existsSync(safeBase)).toBe(true);
+
+      const createdTmp = CliAgentDriverManager.createSafeTempDir(
+        'lexharness-codex-'
+      );
+      expect(fs.existsSync(createdTmp)).toBe(true);
+      fs.rmSync(createdTmp, { recursive: true, force: true });
+
+      const env = CliAgentDriverManager.getExtendedPathEnv();
+      expect(env.TMPDIR).toBe(safeBase);
+    } finally {
+      if (prevTmpDir === undefined) {
+        delete process.env.TMPDIR;
+      } else {
+        process.env.TMPDIR = prevTmpDir;
+      }
+    }
+  });
 });

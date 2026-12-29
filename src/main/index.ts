@@ -1214,6 +1214,7 @@ async function createWindow(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
+  process.env.TMPDIR = CliAgentDriverManager.getSafeTmpBaseDir();
   const userDataDir = path.join(app.getPath('userData'), 'lexharness-data');
   if (!fs.existsSync(userDataDir)) {
     fs.mkdirSync(userDataDir, { recursive: true });
