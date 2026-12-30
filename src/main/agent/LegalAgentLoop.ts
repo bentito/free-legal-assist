@@ -430,6 +430,11 @@ export class LegalAgentLoop {
               )
               .join('\n');
 
+            const isComplaintOrPetition = /\b(complaint|petition)\b/i.test(userPrompt);
+            const completionInstruction = isComplaintOrPetition
+              ? `Produce the COMPLETE, final, verified legal work product in full (including caption, all factual allegations with exact Bates pinpoints, all counts/causes of action, and prayer for relief), curing every objection above. Output the entire pleading directly in your response without omitting or truncating any section.`
+              : `Produce the COMPLETE, final, verified legal work product in full matching the requested filing/document type (including all factual record pinpoints, legal arguments, and conclusion/relief requested), curing every objection above. Output the entire document directly in your response without omitting or truncating any section.`;
+
             const revRes = await this.llmClient.generateText({
               provider: effectivePrimaryProvider,
               model: effectivePrimaryModel,
@@ -439,7 +444,7 @@ export class LegalAgentLoop {
                 `RETRIEVED RECORD:\n${scrubbedCorpus}`,
                 `YOUR INITIAL CANDIDATE DRAFT:\n${candidateDraft}`,
                 `MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE:\n${objectionsFormatted}`,
-                `Produce the COMPLETE, final, verified legal work product in full (including caption, all factual allegations with exact Bates pinpoints, all counts/causes of action, and prayer for relief), curing every objection above. Output the entire pleading directly in your response without omitting or truncating any section.`,
+                completionInstruction,
               ].join('\n\n'),
             });
             const revTrimmed = (revRes.text || '').trim();
@@ -459,35 +464,71 @@ export class LegalAgentLoop {
                 candidateDraft = revTrimmed;
                 revisedRedlineContent = revTrimmed;
               }
+              revisedRedlineRationale = `Cured ${gateResult.combinedObjections.length} adversarial review objections.`;
             } else {
-              // Never overwrite a valid initial draft with an empty string; complete/cure the initial draft instead
-              const completedFromInitial = this.llmClient.completeCutOffLegalDraft({
-                partialDraft: candidateDraft,
-                userPrompt,
-                matter,
-                docs,
-                isRevisionPass: true,
-                objectionsToCure: gateResult.combinedObjections,
+              // Preserve the valid initial draft honestly without claiming objections were cured.
+              const reason = 'Revision model returned an empty response.';
+              emit({
+                phase: 'revising_after_critique',
+                statusText: `Revision pass failed (${reason}); preserving initial draft with unresolved objections.`,
               });
-              candidateDraft = completedFromInitial.draftText;
-              revisedRedlineContent = completedFromInitial.proposedRedlineContent;
+              const baseDraft = MultiLLMClient.isDraftCutOff(candidateDraft, userPrompt)
+                ? this.llmClient.completeCutOffLegalDraft({
+                    partialDraft: candidateDraft,
+                    userPrompt,
+                    matter,
+                    docs,
+                    isRevisionPass: false,
+                  }).draftText
+                : candidateDraft;
+              const unresolvedSummary = gateResult.combinedObjections
+                .map(
+                  (o, idx) =>
+                    `${idx + 1}. **Unresolved [${o.category}] (${o.location})**: ${o.requiredFix}`
+                )
+                .join('\n');
+              candidateDraft = [
+                baseDraft,
+                `---`,
+                `> **Revision Pass Notice (${effectivePrimaryProvider.toUpperCase()} / ${effectivePrimaryModel})**: Automated revision failed (\`${reason}\`). Your initial draft above was preserved verbatim; the ${gateResult.combinedObjections.length} adversarial review objection(s) below were **not** automatically cured and require review or retry:`,
+                unresolvedSummary,
+              ].join('\n\n');
+              revisionRoundsCompleted = 0;
+              revisedRedlineContent = undefined;
             }
-            revisedRedlineRationale = `Cured ${gateResult.combinedObjections.length} adversarial review objections.`;
-          } catch {
-            // If the live revision pass fails after a valid initial draft was already generated,
-            // deterministically apply the peer-review cures onto the initial draft rather than
-            // turning the valid pleading into a Model Call Error card.
-            const completedFromInitial = this.llmClient.completeCutOffLegalDraft({
-              partialDraft: candidateDraft,
-              userPrompt,
-              matter,
-              docs,
-              isRevisionPass: true,
-              objectionsToCure: gateResult.combinedObjections,
+          } catch (revErr) {
+            const rawErrMsg = (revErr as Error)?.message || '';
+            if (/confidentiality|pii engine unavailable|outbound.*guard/i.test(rawErrMsg)) {
+              throw revErr;
+            }
+            const reason = rawErrMsg.replace(/[\r\n]+/g, ' ').trim() || 'Unknown revision error.';
+            emit({
+              phase: 'revising_after_critique',
+              statusText: `Revision pass failed (${reason}); preserving initial draft with unresolved objections.`,
             });
-            candidateDraft = completedFromInitial.draftText;
-            revisedRedlineContent = completedFromInitial.proposedRedlineContent;
-            revisedRedlineRationale = `Cured ${gateResult.combinedObjections.length} adversarial review objections.`;
+            const baseDraft = MultiLLMClient.isDraftCutOff(candidateDraft, userPrompt)
+              ? this.llmClient.completeCutOffLegalDraft({
+                  partialDraft: candidateDraft,
+                  userPrompt,
+                  matter,
+                  docs,
+                  isRevisionPass: false,
+                }).draftText
+              : candidateDraft;
+            const unresolvedSummary = gateResult.combinedObjections
+              .map(
+                (o, idx) =>
+                  `${idx + 1}. **Unresolved [${o.category}] (${o.location})**: ${o.requiredFix}`
+              )
+              .join('\n');
+            candidateDraft = [
+              baseDraft,
+              `---`,
+              `> **Revision Pass Notice (${effectivePrimaryProvider.toUpperCase()} / ${effectivePrimaryModel})**: Automated revision failed (\`${reason}\`). Your initial draft above was preserved verbatim; the ${gateResult.combinedObjections.length} adversarial review objection(s) below were **not** automatically cured and require review or retry:`,
+              unresolvedSummary,
+            ].join('\n\n');
+            revisionRoundsCompleted = 0;
+            revisedRedlineContent = undefined;
           }
         } else {
           const revisedSim = this.llmClient.generateGroundedLegalDraft({

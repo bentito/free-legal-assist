@@ -615,27 +615,34 @@ export class MultiLLMClient {
             .join('\n\n')
         : `1. Plaintiff incorporates the factual allegations, notice, and damages documented in the matter record for **${matter.name}** (${matter.clientName}) [${primaryExhibit?.batesRange ?? 'DOC-0001'}].`;
 
-    // Strip any broken trailing heading or mid-word line at the end of partialDraft
-    const rawLines = trimmedPartial.split(/\r?\n/);
-    while (rawLines.length > 0) {
-      const tail = rawLines[rawLines.length - 1].trim();
-      if (!tail) {
-        rawLines.pop();
-        continue;
-      }
-      if (
-        /^#{1,6}\s+/.test(tail) ||
-        /^[-*_]{3,}$/.test(tail) ||
-        /^COMPLAINT\s+FOR\b/i.test(tail) ||
-        /\b(?:FOR|AND|OR|OF|TO|IN|THE|WITH|BY|UNDER|PURSUANT|[A-Z])\s*$/.test(tail)
-      ) {
-        rawLines.pop();
+    const wasActuallyCutOff = MultiLLMClient.isDraftCutOff(
+      trimmedPartial,
+      userPrompt
+    );
+
+    // Strip any broken trailing heading or mid-word line ONLY when the draft was actually cut off
+    let cleanedPrefix = trimmedPartial;
+    if (wasActuallyCutOff) {
+      const rawLines = trimmedPartial.split(/\r?\n/);
+      while (rawLines.length > 0) {
+        const tail = rawLines[rawLines.length - 1].trim();
+        if (!tail) {
+          rawLines.pop();
+          continue;
+        }
+        if (
+          /^#{1,6}\s+/.test(tail) ||
+          /^[-*_]{3,}$/.test(tail) ||
+          /^COMPLAINT\s+FOR\b/i.test(tail) ||
+          /\b(?:FOR|AND|OR|OF|TO|IN|THE|WITH|BY|UNDER|PURSUANT|[A-Z])\s*$/.test(tail)
+        ) {
+          rawLines.pop();
+          break;
+        }
         break;
       }
-      break;
+      cleanedPrefix = rawLines.join('\n').trim();
     }
-
-    const cleanedPrefix = rawLines.join('\n').trim();
     const lowerPrefix = cleanedPrefix.toLowerCase();
 
     const courtMatch =
@@ -645,10 +652,6 @@ export class MultiLLMClient {
     const targetForum = courtMatch.trim();
 
     const sectionsToAppend: string[] = [];
-    const wasActuallyCutOff = MultiLLMClient.isDraftCutOff(
-      trimmedPartial,
-      userPrompt
-    );
     const isComplaintOrPetition = /\b(complaint|petition)\b/i.test(userPrompt);
 
     if (wasActuallyCutOff) {
@@ -707,15 +710,27 @@ export class MultiLLMClient {
     }
 
     if (isRevisionPass && objectionsToCure && objectionsToCure.length > 0) {
-      const curedSummary = objectionsToCure
-        .map(
-          (o, idx) =>
-            `${idx + 1}. **Cured [${o.category}] (${o.location})**: ${o.requiredFix}`
-        )
-        .join('\n');
-      sectionsToAppend.push(
-        `---\n\n### Revisions Applied After Multi-LLM Adversarial Gate\n\n${curedSummary}`
-      );
+      if (wasActuallyCutOff) {
+        const curedSummary = objectionsToCure
+          .map(
+            (o, idx) =>
+              `${idx + 1}. **Cured [${o.category}] (${o.location})**: ${o.requiredFix}`
+          )
+          .join('\n');
+        sectionsToAppend.push(
+          `---\n\n### Revisions Applied After Multi-LLM Adversarial Gate\n\n${curedSummary}`
+        );
+      } else {
+        const pendingSummary = objectionsToCure
+          .map(
+            (o, idx) =>
+              `${idx + 1}. **Pending Review [${o.category}] (${o.location})**: ${o.requiredFix}`
+          )
+          .join('\n');
+        sectionsToAppend.push(
+          `---\n\n### Uncured Adversarial Review Objections (Manual Review Required)\n\n${pendingSummary}`
+        );
+      }
     }
 
     const completedText = [cleanedPrefix, ...sectionsToAppend]
@@ -725,7 +740,9 @@ export class MultiLLMClient {
     return {
       draftText: completedText,
       proposedRedlineContent: completedText,
-      proposedRedlineRationale: `Completed full legal pleading and cured ${(objectionsToCure || []).length} adversarial review objection(s) grounded in ${primaryExhibit?.title ?? matter.name} [${primaryExhibit?.batesRange ?? 'DOC-0001'}].`,
+      proposedRedlineRationale: wasActuallyCutOff
+        ? `Completed full legal pleading and cured ${(objectionsToCure || []).length} adversarial review objection(s) grounded in ${primaryExhibit?.title ?? matter.name} [${primaryExhibit?.batesRange ?? 'DOC-0001'}].`
+        : `Preserved complete draft with ${(objectionsToCure || []).length} pending adversarial review objection(s) for manual review.`,
     };
   }
 

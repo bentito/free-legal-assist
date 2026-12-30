@@ -109,6 +109,7 @@ export class CliAgentDriverManager {
             ],
             {
               encoding: 'utf8',
+              env: this.getExtendedPathEnv(),
               cwd: this.getSafeFallbackCwd(),
               stdio: ['ignore', 'pipe', 'ignore'],
               timeout: 2500,
@@ -254,33 +255,62 @@ export class CliAgentDriverManager {
     }
   }
 
+  private static readonly EPHEMERAL_HARNESS_TMP_RE =
+    /antigravity-tmp|[\\/]run-[A-Z0-9_-]+/i;
+
+  private static isWritableDirectory(dir: string): boolean {
+    if (!dir) return false;
+    try {
+      if (!fs.existsSync(dir)) return false;
+      if (!fs.statSync(dir).isDirectory()) return false;
+      fs.accessSync(dir, fs.constants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
-   * Resolves a guaranteed-existing base temporary directory for CLI agent execution.
+   * Resolves a guaranteed-existing, writable base temporary directory for CLI agent execution.
    * Guards against inherited ephemeral harness temp directories (such as
-   * `antigravity-tmp/.../run-XXXXXX`) that may be deleted after the parent shell exits.
+   * `antigravity-tmp/.../run-XXXXXX`) or deleted stale directories.
    */
   static getSafeTmpBaseDir(): string {
     const rawTmp = os.tmpdir();
-    const isEphemeralHarnessTmp =
-      /antigravity-tmp|\/run-[A-Z0-9_-]+/i.test(rawTmp);
     const systemFallback =
       process.platform === 'win32'
         ? path.join(os.homedir(), 'AppData', 'Local', 'Temp')
         : '/tmp';
 
-    const candidates = isEphemeralHarnessTmp
-      ? [systemFallback, rawTmp]
-      : [rawTmp, systemFallback];
+    if (
+      rawTmp &&
+      !this.EPHEMERAL_HARNESS_TMP_RE.test(rawTmp) &&
+      this.isWritableDirectory(rawTmp)
+    ) {
+      return rawTmp;
+    }
 
-    for (const dir of candidates) {
-      if (!dir) continue;
+    try {
+      if (!fs.existsSync(systemFallback)) {
+        fs.mkdirSync(systemFallback, { recursive: true });
+      }
+      if (this.isWritableDirectory(systemFallback)) {
+        return systemFallback;
+      }
+    } catch {
+      // fall through to last-resort attempt on rawTmp
+    }
+
+    if (rawTmp) {
       try {
-        if (!fs.existsSync(dir)) {
-          fs.mkdirSync(dir, { recursive: true });
+        if (!fs.existsSync(rawTmp)) {
+          fs.mkdirSync(rawTmp, { recursive: true });
         }
-        return dir;
+        if (this.isWritableDirectory(rawTmp)) {
+          return rawTmp;
+        }
       } catch {
-        // try next candidate
+        // ignore
       }
     }
     return systemFallback;
@@ -341,12 +371,13 @@ export class CliAgentDriverManager {
       .join(sep);
 
     const safeTmp = this.getSafeTmpBaseDir();
-    const rawTmpEnv =
-      process.env.TMPDIR || process.env.TMP || process.env.TEMP || '';
+    const rawTmpEnv = isWin
+      ? process.env.TEMP || process.env.TMP || process.env.TMPDIR || ''
+      : process.env.TMPDIR || process.env.TMP || process.env.TEMP || '';
     const hasStaleOrEphemeralTmp =
       !rawTmpEnv ||
-      /antigravity-tmp|\/run-[A-Z0-9_-]+/i.test(rawTmpEnv) ||
-      !fs.existsSync(rawTmpEnv);
+      this.EPHEMERAL_HARNESS_TMP_RE.test(rawTmpEnv) ||
+      !this.isWritableDirectory(rawTmpEnv);
 
     return {
       ...process.env,
