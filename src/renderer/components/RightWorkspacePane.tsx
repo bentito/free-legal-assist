@@ -86,6 +86,7 @@ interface RightWorkspacePaneProps {
   onNewIssue?: () => void;
   onMergeBackIssue?: (issueId: string) => void;
   onSynthesizeMasterBrief?: () => void;
+  latestReviewIncomplete?: boolean;
 }
 
 export type RightTab = 'redline' | 'corpus' | 'chronology';
@@ -200,6 +201,7 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
   onNewIssue,
   onMergeBackIssue,
   onSynthesizeMasterBrief,
+  latestReviewIncomplete = false,
 }) => {
   const [internalTab, setInternalTab] = useState<RightTab>('redline');
   const activeTab = currentTab ?? internalTab;
@@ -480,10 +482,17 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
                   <div className="flex items-center gap-1.5 mt-0.5 text-[10.5px] text-zinc-500">
                     <span>Draft v{activeVersion.versionNumber}</span>
                     <span>•</span>
-                    <span className="inline-flex items-center gap-1 text-emerald-400/90">
-                      <CheckCircle2 className="w-3 h-3" />
-                      <span>Peer Reviewed</span>
-                    </span>
+                    {latestReviewIncomplete ? (
+                      <span className="inline-flex items-center gap-1 text-amber-400">
+                        <AlertCircle className="w-3 h-3" />
+                        <span>Review Incomplete</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-emerald-400/90">
+                        <CheckCircle2 className="w-3 h-3" />
+                        <span>Peer Reviewed</span>
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>

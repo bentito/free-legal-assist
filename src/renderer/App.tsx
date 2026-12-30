@@ -3,6 +3,7 @@ import {
   AdversarialReviewMode,
   AgentProgressEvent,
   AppBootstrapState,
+  CitationAuditEntry,
   ConfidentialEntityCategory,
   LLMProviderId,
   Matter,
@@ -46,6 +47,7 @@ import {
   Cpu,
   Download,
   Edit3,
+  ExternalLink,
   FileCheck2,
   FileSearch,
   FileUp,
@@ -56,6 +58,7 @@ import {
   PanelRight,
   Plug,
   Plus,
+  RefreshCw,
   RotateCcw,
   Scale,
   ScrollText,
@@ -111,16 +114,266 @@ const getMonogram = (clientName: string, matterName: string): { code: string; co
   return { code, colorClass: BADGE_PALETTE[Math.abs(hash) % BADGE_PALETTE.length] };
 };
 
+const isCitationFlagged = (entry: CitationAuditEntry): boolean =>
+  entry.existenceStatus === 'NOT_FOUND' ||
+  Boolean(entry.caseNameMismatch) ||
+  entry.holdingMatch === 'DISSENT_OR_CONCURRENCE_ONLY' ||
+  entry.holdingMatch === 'MISQUOTED' ||
+  entry.holdingMatch === 'OVERSTATED_OR_DISTINGUISHABLE';
+
+const getExistenceBadge = (
+  status: CitationAuditEntry['existenceStatus']
+): { label: string; className: string } => {
+  switch (status) {
+    case 'VERIFIED':
+      return {
+        label: 'Verified',
+        className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+      };
+    case 'VERIFIED_LOCAL_CORPUS':
+      return {
+        label: 'Verified (Local Corpus)',
+        className: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+      };
+    case 'NOT_FOUND':
+      return {
+        label: 'Not Found',
+        className: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+      };
+    case 'AMBIGUOUS':
+      return {
+        label: 'Ambiguous',
+        className: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+      };
+    case 'OFFLINE_UNCHECKED':
+    default:
+      return {
+        label: 'Offline — Unchecked',
+        className: 'bg-zinc-500/15 text-zinc-300 border-white/[0.12]',
+      };
+  }
+};
+
+const getHoldingBadge = (
+  match: CitationAuditEntry['holdingMatch']
+): { label: string; className: string } => {
+  switch (match) {
+    case 'SUPPORTS_HOLDING':
+      return {
+        label: 'Supports Holding',
+        className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+      };
+    case 'DISSENT_OR_CONCURRENCE_ONLY':
+      return {
+        label: 'Dissent / Concurrence Only',
+        className: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+      };
+    case 'OVERSTATED_OR_DISTINGUISHABLE':
+      return {
+        label: 'Overstated / Distinguishable',
+        className: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+      };
+    case 'MISQUOTED':
+      return {
+        label: 'Misquoted',
+        className: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+      };
+    case 'UNVERIFIED':
+    default:
+      return {
+        label: 'Unverified',
+        className: 'bg-zinc-500/15 text-zinc-300 border-white/[0.12]',
+      };
+  }
+};
+
+const getOpinionRoleLabel = (
+  role: CitationAuditEntry['matchedOpinionRole'],
+  author?: string
+): string => {
+  const base =
+    role === 'MAJORITY_OR_LEAD'
+      ? 'Majority / Lead'
+      : role === 'PLURALITY'
+        ? 'Plurality'
+        : role === 'CONCURRENCE'
+          ? 'Concurrence'
+          : role === 'CONCURRENCE_IN_PART'
+            ? 'Concurrence in part / Dissent in part'
+            : role === 'DISSENT'
+              ? 'Dissent'
+              : role === 'COMBINED_UNSPLIT'
+                ? 'Combined Opinion'
+                : role === 'LOCAL_CORPUS'
+                  ? 'Local Compendium'
+                  : 'Unknown';
+  return author ? `${base} — ${author}` : base;
+};
+
+const escapeRegex = (raw: string): string =>
+  raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+interface InlineCitationRenderOptions {
+  msgId?: string;
+  citationAudit?: CitationAuditEntry[];
+  activePopoverKey?: string | null;
+  onTogglePopover?: (key: string | null) => void;
+  onOpenExternalUrl?: (url: string) => void;
+}
+
 /**
  * Highlights inline legal citations, statutes, and Bates ranges as subtle T3-style monospace pills
  * and formats inline Markdown (**bold**, *italic*, `code`) without showing raw asterisks.
  */
-const highlightCitationsOnly = (text: string, keyPrefix = 'c'): React.ReactNode[] => {
-  const citationRegex = /(\b(?:(?:DEF|STATE|EX|DOC|WP|AUTH|APEX)-[A-Z0-9-]+(?:–[A-Z0-9-]+)?|\d{4}\s+VT\s+\d+|\d+\s+V\.S\.A\.\s+§\s*\d+[a-z0-9()]*|T\.C\.A\.\s+§\s*[\d-]+|Tenn\.\s+Code\s+Ann\.\s+§\s*[\d-a-z()]+|V\.R\.Cr\.P\.\s+\d+[a-z0-9()]*|V\.R\.E\.\s+\d+[a-z0-9()]*|Article\s+11)\b)/g;
+const highlightCitationsOnly = (
+  text: string,
+  keyPrefix = 'c',
+  options?: InlineCitationRenderOptions
+): React.ReactNode[] => {
+  const auditEntries = options?.citationAudit || [];
+  const auditLookup = new Map<string, CitationAuditEntry>();
+  for (const entry of auditEntries) {
+    auditLookup.set(entry.normalizedCitation.toLowerCase(), entry);
+    auditLookup.set(entry.rawCitation.toLowerCase(), entry);
+  }
+  const extraParts = Array.from(
+    new Set(
+      auditEntries
+        .flatMap((e) => [e.rawCitation, e.normalizedCitation])
+        .filter((s) => s && s.trim().length >= 4)
+    )
+  )
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegex);
+
+  const staticCore =
+    '(?:DEF|STATE|EX|DOC|WP|AUTH|APEX)-[A-Z0-9-]+(?:–[A-Z0-9-]+)?|\\d{4}\\s+VT\\s+\\d+|\\d+\\s+V\\.S\\.A\\.\\s+§\\s*\\d+[a-z0-9()]*|T\\.C\\.A\\.\\s+§\\s*[\\d-]+|Tenn\\.\\s+Code\\s+Ann\\.\\s+§\\s*[\\d-a-z()]+|V\\.R\\.Cr\\.P\\.\\s+\\d+[a-z0-9()]*|V\\.R\\.E\\.\\s+\\d+[a-z0-9()]*|Article\\s+11';
+  const combinedSource =
+    extraParts.length > 0
+      ? `(${extraParts.join('|')}|\\b(?:${staticCore})\\b)`
+      : `(\\b(?:${staticCore})\\b)`;
+  const citationRegex = new RegExp(combinedSource, 'g');
   const parts = text.split(citationRegex);
   return parts.map((part, i) => {
-    if (citationRegex.test(part)) {
-      citationRegex.lastIndex = 0;
+    if (!part) return null;
+    const isMatch = i % 2 === 1;
+    if (isMatch) {
+      const normalizedPart = part.replace(/\s+/g, ' ').trim().toLowerCase();
+      const audited = auditLookup.get(normalizedPart);
+      if (audited && options?.onTogglePopover) {
+        const popKey = `${options.msgId || 'msg'}:${keyPrefix}:${i}`;
+        const isPopOpen = options.activePopoverKey === popKey;
+        const flagged = isCitationFlagged(audited);
+        const isVerifiedAndSupported =
+          (audited.existenceStatus === 'VERIFIED' ||
+            audited.existenceStatus === 'VERIFIED_LOCAL_CORPUS') &&
+          audited.holdingMatch === 'SUPPORTS_HOLDING';
+        const pillTone = flagged
+          ? 'bg-rose-500/15 border-rose-500/35 text-rose-200 hover:bg-rose-500/25'
+          : isVerifiedAndSupported
+            ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200 hover:bg-emerald-500/25'
+            : 'bg-amber-500/10 border-amber-500/30 text-amber-200 hover:bg-amber-500/20';
+        const exBadge = getExistenceBadge(audited.existenceStatus);
+        const holdBadge = getHoldingBadge(audited.holdingMatch);
+        return (
+          <span key={`${keyPrefix}-${i}`} className="relative inline-block">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                options.onTogglePopover?.(isPopOpen ? null : popKey);
+              }}
+              title={`${exBadge.label} • ${holdBadge.label} — click for details`}
+              className={`px-1.5 py-0.5 mx-0.5 rounded border font-mono text-[12px] cursor-pointer transition ${pillTone}`}
+            >
+              {part}
+            </button>
+            {isPopOpen && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="fixed sm:absolute left-0 top-full mt-1.5 z-40 w-[340px] max-w-[85vw] p-3 rounded-xl bg-[#111115] border border-white/[0.14] shadow-2xl text-left text-[11px] font-sans space-y-2"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="font-mono text-zinc-100 font-semibold leading-snug">
+                    {audited.normalizedCitation}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => options.onTogglePopover?.(null)}
+                    className="text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+                      Authority Exists
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded border text-[10px] ${exBadge.className}`}
+                    >
+                      {exBadge.label}
+                    </span>
+                  </div>
+                  {audited.canonicalCaseName && (
+                    <div className="text-zinc-200">
+                      {audited.canonicalCaseName}
+                      {audited.court || audited.year
+                        ? ` (${[audited.court, audited.year].filter(Boolean).join(', ')})`
+                        : ''}
+                    </div>
+                  )}
+                  <div className="text-zinc-400 leading-relaxed">
+                    {audited.existenceDetail}
+                  </div>
+                  {audited.courtListenerUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        options.onOpenExternalUrl?.(audited.courtListenerUrl!)
+                      }
+                      className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200 underline cursor-pointer"
+                    >
+                      <span>Open CourtListener opinion</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-1.5 pt-1.5 border-t border-white/[0.06]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+                      Holding Match
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded border text-[10px] ${holdBadge.className}`}
+                    >
+                      {holdBadge.label}
+                    </span>
+                  </div>
+                  <div className="text-zinc-300 text-[10.5px]">
+                    Opinion role:{' '}
+                    {getOpinionRoleLabel(
+                      audited.matchedOpinionRole,
+                      audited.matchedOpinionAuthor
+                    )}
+                  </div>
+                  <div className="text-zinc-400 leading-relaxed">
+                    {audited.holdingRationale}
+                  </div>
+                  {audited.supportingExcerpt && (
+                    <pre className="p-2 rounded bg-[#09090b] border border-white/[0.06] text-[10px] text-zinc-400 whitespace-pre-wrap max-h-28 overflow-y-auto font-sans">
+                      {audited.supportingExcerpt}
+                    </pre>
+                  )}
+                </div>
+              </div>
+            )}
+          </span>
+        );
+      }
       return (
         <code
           key={`${keyPrefix}-${i}`}
@@ -134,7 +387,10 @@ const highlightCitationsOnly = (text: string, keyPrefix = 'c'): React.ReactNode[
   });
 };
 
-const highlightInlineCitations = (text: string): React.ReactNode[] => {
+const highlightInlineCitations = (
+  text: string,
+  options?: InlineCitationRenderOptions
+): React.ReactNode[] => {
   if (!text) return [];
   const inlineMarkdownRegex =
     /(\*\*\*[\s\S]+?\*\*\*|\*\*[\s\S]+?\*\*|__[\s\S]+?__|\*[^\s*](?:[\s\S]*?[^\s*])?\*|`[^`]+`)/g;
@@ -144,7 +400,7 @@ const highlightInlineCitations = (text: string): React.ReactNode[] => {
     if (tok.startsWith('***') && tok.endsWith('***') && tok.length > 6) {
       return (
         <strong key={idx} className="font-semibold italic text-zinc-100">
-          {highlightCitationsOnly(tok.slice(3, -3), `bi-${idx}`)}
+          {highlightCitationsOnly(tok.slice(3, -3), `bi-${idx}`, options)}
         </strong>
       );
     }
@@ -155,14 +411,14 @@ const highlightInlineCitations = (text: string): React.ReactNode[] => {
     ) {
       return (
         <strong key={idx} className="font-semibold text-zinc-100">
-          {highlightCitationsOnly(tok.slice(2, -2), `b-${idx}`)}
+          {highlightCitationsOnly(tok.slice(2, -2), `b-${idx}`, options)}
         </strong>
       );
     }
     if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
       return (
         <em key={idx} className="italic text-zinc-300">
-          {highlightCitationsOnly(tok.slice(1, -1), `i-${idx}`)}
+          {highlightCitationsOnly(tok.slice(1, -1), `i-${idx}`, options)}
         </em>
       );
     }
@@ -178,7 +434,7 @@ const highlightInlineCitations = (text: string): React.ReactNode[] => {
     }
     return (
       <React.Fragment key={idx}>
-        {highlightCitationsOnly(tok.replace(/\*\*/g, ''), `p-${idx}`)}
+        {highlightCitationsOnly(tok.replace(/\*\*/g, ''), `p-${idx}`, options)}
       </React.Fragment>
     );
   });
@@ -187,7 +443,10 @@ const highlightInlineCitations = (text: string): React.ReactNode[] => {
 /**
  * Renders legal work product with calm, T3 Code-style typography, lists, tables, and headers
  */
-const renderCalmLegalContent = (content: string): React.ReactNode => {
+const renderCalmLegalContent = (
+  content: string,
+  options?: InlineCitationRenderOptions
+): React.ReactNode => {
   const safeContent = content || '';
   const isModelError = safeContent.startsWith('### Model Call Error');
   const lines = safeContent.split('\n');
@@ -238,7 +497,7 @@ const renderCalmLegalContent = (content: string): React.ReactNode => {
                 <tr className="border-b border-white/[0.08] bg-white/[0.03] text-zinc-200 font-semibold">
                   {header.map((cell, ci) => (
                     <th key={ci} className="px-3 py-2 align-top">
-                      {highlightInlineCitations(cell)}
+                      {highlightInlineCitations(cell, options)}
                     </th>
                   ))}
                 </tr>
@@ -248,7 +507,7 @@ const renderCalmLegalContent = (content: string): React.ReactNode => {
                   <tr key={ri} className="hover:bg-white/[0.015]">
                     {row.map((cell, ci) => (
                       <td key={ci} className="px-3 py-2 align-top text-zinc-300">
-                        {highlightInlineCitations(cell)}
+                        {highlightInlineCitations(cell, options)}
                       </td>
                     ))}
                   </tr>
@@ -284,7 +543,7 @@ const renderCalmLegalContent = (content: string): React.ReactNode => {
           key={`bq-${idx}`}
           className="px-3.5 py-2 rounded-lg bg-white/[0.03] border-l-2 border-amber-400/60 text-[13px] text-zinc-300"
         >
-          {highlightInlineCitations(cleanedQuote)}
+          {highlightInlineCitations(cleanedQuote, options)}
         </div>
       );
       idx++;
@@ -296,7 +555,7 @@ const renderCalmLegalContent = (content: string): React.ReactNode => {
       const hText = line.replace(/^####\s+/, '').replace(/^\*\*([\s\S]+)\*\*$/, '$1');
       elements.push(
         <h5 key={`h4-${idx}`} className="text-[13px] font-semibold text-zinc-200 pt-1.5">
-          {highlightInlineCitations(hText)}
+          {highlightInlineCitations(hText, options)}
         </h5>
       );
       idx++;
@@ -311,7 +570,7 @@ const renderCalmLegalContent = (content: string): React.ReactNode => {
             isModelError ? 'text-rose-300' : 'text-zinc-100 pt-2'
           }`}
         >
-          {highlightInlineCitations(hText)}
+          {highlightInlineCitations(hText, options)}
         </h4>
       );
       idx++;
@@ -324,7 +583,7 @@ const renderCalmLegalContent = (content: string): React.ReactNode => {
           key={`h2-${idx}`}
           className="text-[15px] font-semibold text-zinc-100 pt-3 pb-0.5 border-b border-white/[0.06]"
         >
-          {highlightInlineCitations(hText)}
+          {highlightInlineCitations(hText, options)}
         </h3>
       );
       idx++;
@@ -342,7 +601,7 @@ const renderCalmLegalContent = (content: string): React.ReactNode => {
           key={`cap-${idx}`}
           className="text-[12.5px] font-semibold tracking-wide text-zinc-100 pt-2.5"
         >
-          {highlightInlineCitations(line)}
+          {highlightInlineCitations(line, options)}
         </div>
       );
       idx++;
@@ -358,7 +617,7 @@ const renderCalmLegalContent = (content: string): React.ReactNode => {
             {numberedMatch[1]}
           </span>
           <div className="flex-1 min-w-0">
-            {highlightInlineCitations(numberedMatch[2])}
+            {highlightInlineCitations(numberedMatch[2], options)}
           </div>
         </div>
       );
@@ -373,7 +632,7 @@ const renderCalmLegalContent = (content: string): React.ReactNode => {
         <div key={`bul-${idx}`} className="flex items-start gap-2.5 pl-4">
           <span className="text-zinc-500 shrink-0 select-none">•</span>
           <div className="flex-1 min-w-0">
-            {highlightInlineCitations(bulletMatch[2])}
+            {highlightInlineCitations(bulletMatch[2], options)}
           </div>
         </div>
       );
@@ -383,7 +642,7 @@ const renderCalmLegalContent = (content: string): React.ReactNode => {
 
     elements.push(
       <p key={`p-${idx}`} className="text-zinc-200/95">
-        {highlightInlineCitations(rawLine)}
+        {highlightInlineCitations(rawLine, options)}
       </p>
     );
     idx++;
@@ -461,6 +720,36 @@ export const App: React.FC = () => {
   const [expandedToolCallIds, setExpandedToolCallIds] = useState<
     Record<string, boolean>
   >({});
+  const [expandedCitationIds, setExpandedCitationIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [retryingReviewMsgIds, setRetryingReviewMsgIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [activeCitationPopoverKey, setActiveCitationPopoverKey] = useState<
+    string | null
+  >(null);
+
+  const handleRetryMessageReview = async (messageId: string) => {
+    if (!activeMatter || retryingReviewMsgIds[messageId]) return;
+    setRetryingReviewMsgIds((prev) => ({ ...prev, [messageId]: true }));
+    try {
+      const updated = await ipcBridge.retryMessageReview({
+        matterId: activeMatter.id,
+        messageId,
+      });
+      setState(updated);
+      setExpandedReviewMsgIds((prev) => ({ ...prev, [messageId]: true }));
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to retry adversarial peer review.'
+      );
+    } finally {
+      setRetryingReviewMsgIds((prev) => ({ ...prev, [messageId]: false }));
+    }
+  };
 
   // New Matter Modal state
   const [showNewMatterModal, setShowNewMatterModal] = useState(false);
@@ -2019,6 +2308,23 @@ export const App: React.FC = () => {
                   (acc, r) => acc + r.objections.length,
                   0
                 );
+                const failedReviews = msg.adversarialReviews.filter(
+                  (r) =>
+                    r.status === 'ERROR' ||
+                    r.verdict === 'ERROR' ||
+                    r.status === 'SKIPPED' ||
+                    r.verdict === 'SKIPPED'
+                );
+                const hasIncompleteReview = failedReviews.length > 0;
+                const isRetryingReview = Boolean(retryingReviewMsgIds[msg.id]);
+                const citationAudit = msg.citationAudit || [];
+                const verifiedCitationCount = citationAudit.filter(
+                  (c) =>
+                    c.existenceStatus === 'VERIFIED' ||
+                    c.existenceStatus === 'VERIFIED_LOCAL_CORPUS'
+                ).length;
+                const flaggedCitationCount =
+                  citationAudit.filter(isCitationFlagged).length;
                 const toolCallsDurationMs = msg.toolCalls.reduce(
                   (acc, tc) => acc + (tc.durationMs || 12),
                   0
@@ -2099,35 +2405,107 @@ export const App: React.FC = () => {
                           </>
                         )}
 
-                        {msg.adversarialReviews.length > 0 && (
+                        {(msg.adversarialReviews.length > 0 || citationAudit.length > 0) && (
                           <>
                             <span>•</span>
-                            <button
-                              type="button"
-                              id="tour-trace-summary-btn"
-                              onClick={() =>
-                                setExpandedReviewMsgIds((prev) => ({
-                                  ...prev,
-                                  [msg.id]: !prev[msg.id],
-                                }))
-                              }
-                              className="inline-flex items-center gap-1 text-emerald-400/85 hover:text-emerald-300 transition cursor-pointer"
-                              title="Click to toggle Second-Chair Peer Review objections and cures"
-                            >
-                              <span>
-                                Peer Reviewed ({msg.adversarialReviews.length}{' '}
-                                checks
-                                {totalObjections > 0
-                                  ? `, ${totalObjections} cured`
-                                  : ''}
-                                )
+                            {hasIncompleteReview ? (
+                              <span className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  id="tour-trace-summary-btn"
+                                  onClick={() =>
+                                    setExpandedReviewMsgIds((prev) => ({
+                                      ...prev,
+                                      [msg.id]: !prev[msg.id],
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 font-medium transition cursor-pointer"
+                                  title="One or more reviewers failed or were unavailable — click to inspect error details"
+                                >
+                                  <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+                                  <span>
+                                    Review Incomplete — Auditor Unavailable
+                                  </span>
+                                  {isReviewExpanded ? (
+                                    <ChevronDown className="w-3.5 h-3.5 text-amber-400" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5 text-amber-400/80" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isRetryingReview}
+                                  onClick={() => handleRetryMessageReview(msg.id)}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-[10.5px] transition cursor-pointer disabled:opacity-50"
+                                  title="Retry CourtListener citation verification and peer review"
+                                >
+                                  <RefreshCw
+                                    className={`w-3 h-3 ${isRetryingReview ? 'animate-spin' : ''}`}
+                                  />
+                                  <span>
+                                    {isRetryingReview ? 'Retrying...' : 'Retry Review'}
+                                  </span>
+                                </button>
                               </span>
-                              {isReviewExpanded ? (
-                                <ChevronDown className="w-3.5 h-3.5 text-emerald-400" />
-                              ) : (
-                                <ChevronRight className="w-3.5 h-3.5 text-emerald-500/70" />
-                              )}
-                            </button>
+                            ) : msg.adversarialReviews.length > 0 ? (
+                              <button
+                                type="button"
+                                id="tour-trace-summary-btn"
+                                onClick={() =>
+                                  setExpandedReviewMsgIds((prev) => ({
+                                    ...prev,
+                                    [msg.id]: !prev[msg.id],
+                                  }))
+                                }
+                                className={`inline-flex items-center gap-1 transition cursor-pointer ${
+                                  flaggedCitationCount > 0
+                                    ? 'text-amber-300 hover:text-amber-200'
+                                    : 'text-emerald-400/85 hover:text-emerald-300'
+                                }`}
+                                title="Click to toggle Second-Chair Peer Review objections, citations, and cures"
+                              >
+                                {flaggedCitationCount > 0 && (
+                                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                                )}
+                                <span>
+                                  Peer Reviewed ({msg.adversarialReviews.length}{' '}
+                                  checks
+                                  {totalObjections > 0
+                                    ? `, ${totalObjections} cured`
+                                    : ''}
+                                  {flaggedCitationCount > 0
+                                    ? ` • ${flaggedCitationCount} citation warning${flaggedCitationCount === 1 ? '' : 's'}`
+                                    : ''}
+                                  )
+                                </span>
+                                {isReviewExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5 opacity-80" />
+                                )}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedReviewMsgIds((prev) => ({
+                                    ...prev,
+                                    [msg.id]: !prev[msg.id],
+                                  }))
+                                }
+                                className={`inline-flex items-center gap-1 transition cursor-pointer ${
+                                  flaggedCitationCount > 0
+                                    ? 'text-rose-300 hover:text-rose-200'
+                                    : 'text-sky-300/90 hover:text-sky-200'
+                                }`}
+                                title="Click to inspect the Two-Axis Citation Scorecard"
+                              >
+                                <Scale className="w-3.5 h-3.5" />
+                                <span>
+                                  Citations ({verifiedCitationCount}/{citationAudit.length} verified)
+                                </span>
+                              </button>
+                            )}
                           </>
                         )}
 
@@ -2420,68 +2798,311 @@ export const App: React.FC = () => {
                           )}
                         </div>
 
+                        {/* Fail-Closed Incomplete Review Banner */}
+                        {hasIncompleteReview && (
+                          <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex items-start gap-2 text-rose-200">
+                              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                              <div className="space-y-0.5">
+                                <div className="font-semibold">
+                                  Review Incomplete — Auditor Unavailable
+                                </div>
+                                <div className="text-rose-200/80">
+                                  {failedReviews
+                                    .map(
+                                      (r) =>
+                                        `${r.criticTitle} (${r.model}): ${r.errorMessage || r.dissentingConsiderations || r.verdict}`
+                                    )
+                                    .join(' • ')}
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={isRetryingReview}
+                              onClick={() => handleRetryMessageReview(msg.id)}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-100 font-medium transition cursor-pointer disabled:opacity-50"
+                            >
+                              <RefreshCw
+                                className={`w-3.5 h-3.5 ${isRetryingReview ? 'animate-spin' : ''}`}
+                              />
+                              <span>
+                                {isRetryingReview ? 'Retrying...' : 'Retry Review'}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Two-Axis Citation Verification Scorecard */}
+                        {citationAudit.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="text-[11px] font-semibold text-zinc-200 flex items-center gap-1.5">
+                                <Scale className="w-3.5 h-3.5 text-sky-400" />
+                                <span>
+                                  Citation Verification Scorecard — Authority Exists vs. Holding Match
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 text-[10px]">
+                                <span className="text-emerald-300">
+                                  {verifiedCitationCount}/{citationAudit.length} found
+                                </span>
+                                {flaggedCitationCount > 0 && (
+                                  <span className="text-rose-300 font-medium">
+                                    • {flaggedCitationCount} flagged
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="overflow-x-auto rounded-lg border border-white/[0.08] bg-black/40">
+                              <table className="w-full text-left border-collapse text-[11px]">
+                                <thead>
+                                  <tr className="border-b border-white/[0.08] bg-white/[0.03] text-[10px] uppercase tracking-wider text-zinc-400">
+                                    <th className="px-2.5 py-1.5 font-semibold">
+                                      Citation
+                                    </th>
+                                    <th className="px-2.5 py-1.5 font-semibold">
+                                      Authority Exists (Axis 1)
+                                    </th>
+                                    <th className="px-2.5 py-1.5 font-semibold">
+                                      Holding &amp; Context Match (Axis 2)
+                                    </th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-white/[0.05]">
+                                  {citationAudit.map((entry) => {
+                                    const rowKey = `${msg.id}:${entry.id}`;
+                                    const isRowOpen = Boolean(expandedCitationIds[rowKey]);
+                                    const exBadge = getExistenceBadge(entry.existenceStatus);
+                                    const holdBadge = getHoldingBadge(entry.holdingMatch);
+                                    return (
+                                      <React.Fragment key={entry.id}>
+                                        <tr
+                                          onClick={() =>
+                                            setExpandedCitationIds((prev) => ({
+                                              ...prev,
+                                              [rowKey]: !prev[rowKey],
+                                            }))
+                                          }
+                                          className="hover:bg-white/[0.03] cursor-pointer transition"
+                                        >
+                                          <td className="px-2.5 py-2 align-top">
+                                            <div className="flex items-center gap-1.5">
+                                              {isRowOpen ? (
+                                                <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
+                                              ) : (
+                                                <ChevronRight className="w-3 h-3 text-zinc-500 shrink-0" />
+                                              )}
+                                              <span className="font-mono text-zinc-100">
+                                                {entry.normalizedCitation}
+                                              </span>
+                                            </div>
+                                            <div className="pl-4 mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-500">
+                                              <span>{entry.citationKind}</span>
+                                              {entry.caseNameMismatch && (
+                                                <span className="text-rose-300 font-medium">
+                                                  • Name Mismatch
+                                                </span>
+                                              )}
+                                            </div>
+                                          </td>
+                                          <td className="px-2.5 py-2 align-top space-y-1">
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                              <span
+                                                className={`px-1.5 py-0.5 rounded border text-[10px] ${exBadge.className}`}
+                                              >
+                                                {exBadge.label}
+                                              </span>
+                                              {entry.courtListenerUrl && (
+                                                <button
+                                                  type="button"
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    ipcBridge.openExternalUrl(
+                                                      entry.courtListenerUrl!
+                                                    );
+                                                  }}
+                                                  className="inline-flex items-center gap-1 text-[10px] text-sky-300 hover:text-sky-200 underline cursor-pointer"
+                                                >
+                                                  <span>CourtListener</span>
+                                                  <ExternalLink className="w-2.5 h-2.5" />
+                                                </button>
+                                              )}
+                                            </div>
+                                            {entry.canonicalCaseName && (
+                                              <div className="text-[10.5px] text-zinc-300">
+                                                {entry.canonicalCaseName}
+                                                {entry.court || entry.year
+                                                  ? ` (${[entry.court, entry.year].filter(Boolean).join(', ')})`
+                                                  : ''}
+                                              </div>
+                                            )}
+                                            {!entry.canonicalCaseName && entry.localSourceBates && (
+                                              <div className="text-[10px] font-mono text-zinc-400">
+                                                {entry.localSourceBates}
+                                              </div>
+                                            )}
+                                          </td>
+                                          <td className="px-2.5 py-2 align-top space-y-1">
+                                            <span
+                                              className={`inline-block px-1.5 py-0.5 rounded border text-[10px] ${holdBadge.className}`}
+                                            >
+                                              {holdBadge.label}
+                                            </span>
+                                            {entry.matchedOpinionRole !== 'UNKNOWN' && (
+                                              <div className="text-[10px] text-zinc-400">
+                                                {getOpinionRoleLabel(
+                                                  entry.matchedOpinionRole,
+                                                  entry.matchedOpinionAuthor
+                                                )}
+                                              </div>
+                                            )}
+                                          </td>
+                                        </tr>
+                                        {isRowOpen && (
+                                          <tr className="bg-[#09090b]/80">
+                                            <td colSpan={3} className="px-4 py-2.5 space-y-1.5 text-[10.5px]">
+                                              {entry.opinionBreakdownSummary && (
+                                                <div className="text-zinc-400">
+                                                  <strong className="text-zinc-300">Opinion Structure: </strong>
+                                                  {entry.opinionBreakdownSummary}
+                                                </div>
+                                              )}
+                                              <div className="text-zinc-400">
+                                                <strong className="text-zinc-300">Draft Proposition: </strong>
+                                                {entry.draftProposition}
+                                              </div>
+                                              <div className="text-zinc-300">
+                                                <strong className="text-zinc-200">Holding Rationale: </strong>
+                                                {entry.holdingRationale}
+                                              </div>
+                                              {entry.quoteMatchLocation &&
+                                                entry.quoteMatchLocation !== 'NO_QUOTE' && (
+                                                  <div className="text-zinc-400">
+                                                    <strong className="text-zinc-300">Quote Match: </strong>
+                                                    <span className="font-mono">
+                                                      {entry.quoteMatchLocation}
+                                                    </span>
+                                                  </div>
+                                                )}
+                                              {entry.supportingExcerpt && (
+                                                <pre className="p-2 rounded bg-black/50 border border-white/[0.06] text-[10px] text-zinc-400 whitespace-pre-wrap max-h-36 overflow-y-auto font-sans">
+                                                  {entry.supportingExcerpt}
+                                                </pre>
+                                              )}
+                                            </td>
+                                          </tr>
+                                        )}
+                                      </React.Fragment>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        )}
+
                         {/* Multi-LLM Peer Review Cards */}
                         {msg.adversarialReviews.length > 0 && (
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                            {msg.adversarialReviews.map((rev) => (
-                              <div
-                                key={rev.id}
-                                className="p-3 rounded-lg bg-white/[0.02] border border-white/[0.06] space-y-2"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <div>
-                                    <div className="text-[11.5px] font-medium text-zinc-200">
-                                      {rev.criticTitle}
+                            {msg.adversarialReviews.map((rev) => {
+                              const isRevFailed =
+                                rev.status === 'ERROR' ||
+                                rev.verdict === 'ERROR' ||
+                                rev.status === 'SKIPPED' ||
+                                rev.verdict === 'SKIPPED';
+                              return (
+                                <div
+                                  key={rev.id}
+                                  className={`p-3 rounded-lg space-y-2 border ${
+                                    isRevFailed
+                                      ? 'bg-rose-500/[0.07] border-rose-500/35'
+                                      : 'bg-white/[0.02] border-white/[0.06]'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div>
+                                      <div className="text-[11.5px] font-medium text-zinc-200">
+                                        {rev.criticTitle}
+                                      </div>
+                                      <div className="text-[10px] font-mono text-zinc-500">
+                                        {rev.provider} ({rev.model})
+                                      </div>
                                     </div>
-                                    <div className="text-[10px] font-mono text-zinc-500">
-                                      {rev.provider} ({rev.model})
-                                    </div>
+                                    <span
+                                      className={`px-2 py-0.5 text-[10px] rounded-full ${
+                                        isRevFailed
+                                          ? 'bg-rose-500/20 text-rose-200 border border-rose-400/40'
+                                          : rev.objections.length > 0
+                                            ? 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/25'
+                                            : 'bg-white/[0.05] text-zinc-300'
+                                      }`}
+                                    >
+                                      {rev.status === 'SKIPPED' || rev.verdict === 'SKIPPED'
+                                        ? 'Skipped'
+                                        : isRevFailed
+                                          ? 'Auditor Unavailable'
+                                          : rev.objections.length > 0
+                                            ? `${rev.objections.length} Cured`
+                                            : 'Verified'}
+                                    </span>
                                   </div>
-                                  <span
-                                    className={`px-2 py-0.5 text-[10px] rounded-full ${
-                                      rev.objections.length > 0
-                                        ? 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/25'
-                                        : 'bg-white/[0.05] text-zinc-300'
-                                    }`}
-                                  >
-                                    {rev.objections.length > 0
-                                      ? `${rev.objections.length} Cured`
-                                      : 'Verified'}
-                                  </span>
+
+                                  {isRevFailed && (
+                                    <div className="p-2 rounded bg-black/40 border border-rose-500/25 space-y-1.5 text-[11px] text-rose-200">
+                                      <p className="leading-relaxed">
+                                        {rev.errorMessage || rev.dissentingConsiderations}
+                                      </p>
+                                      <button
+                                        type="button"
+                                        disabled={isRetryingReview}
+                                        onClick={() => handleRetryMessageReview(msg.id)}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/35 text-[10.5px] text-rose-100 cursor-pointer disabled:opacity-50"
+                                      >
+                                        <RefreshCw
+                                          className={`w-3 h-3 ${isRetryingReview ? 'animate-spin' : ''}`}
+                                        />
+                                        <span>
+                                          {isRetryingReview ? 'Retrying...' : 'Retry Review'}
+                                        </span>
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  {rev.objections.map((obj, idx) => (
+                                    <div
+                                      key={idx}
+                                      className="p-2 rounded bg-[#0b0b0e] border border-white/[0.05] space-y-1 text-[11px]"
+                                    >
+                                      <div className="flex items-center justify-between text-[10px]">
+                                        <span className="font-mono text-amber-300/90">
+                                          {obj.category}
+                                        </span>
+                                        <span className="text-zinc-500 truncate max-w-[160px]">
+                                          {obj.location}
+                                        </span>
+                                      </div>
+                                      <p className="text-zinc-400 leading-relaxed">
+                                        <strong className="text-zinc-300">Issue: </strong>
+                                        {obj.critique}
+                                      </p>
+                                      <p className="text-emerald-300/85 leading-relaxed">
+                                        <strong>Cure: </strong>
+                                        {obj.requiredFix}
+                                      </p>
+                                    </div>
+                                  ))}
+
+                                  {!isRevFailed && rev.dissentingConsiderations && (
+                                    <div className="p-2 rounded bg-white/[0.02] text-[11px] text-zinc-400">
+                                      <strong className="text-zinc-300">Bench Note: </strong>
+                                      {rev.dissentingConsiderations}
+                                    </div>
+                                  )}
                                 </div>
-
-                                {rev.objections.map((obj, idx) => (
-                                  <div
-                                    key={idx}
-                                    className="p-2 rounded bg-[#0b0b0e] border border-white/[0.05] space-y-1 text-[11px]"
-                                  >
-                                    <div className="flex items-center justify-between text-[10px]">
-                                      <span className="font-mono text-amber-300/90">
-                                        {obj.category}
-                                      </span>
-                                      <span className="text-zinc-500 truncate max-w-[160px]">
-                                        {obj.location}
-                                      </span>
-                                    </div>
-                                    <p className="text-zinc-400 leading-relaxed">
-                                      <strong className="text-zinc-300">Issue: </strong>
-                                      {obj.critique}
-                                    </p>
-                                    <p className="text-emerald-300/85 leading-relaxed">
-                                      <strong>Cure: </strong>
-                                      {obj.requiredFix}
-                                    </p>
-                                  </div>
-                                ))}
-
-                                {rev.dissentingConsiderations && (
-                                  <div className="p-2 rounded bg-white/[0.02] text-[11px] text-zinc-400">
-                                    <strong className="text-zinc-300">Bench Note: </strong>
-                                    {rev.dissentingConsiderations}
-                                  </div>
-                                )}
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -2567,10 +3188,22 @@ export const App: React.FC = () => {
                               Showing initial pre-review draft before automated citation & opposing counsel cures.
                             </span>
                           </div>
-                          {renderCalmLegalContent(msg.initialDraftBeforeReview)}
+                          {renderCalmLegalContent(msg.initialDraftBeforeReview, {
+                            msgId: `${msg.id}-init`,
+                            citationAudit,
+                            activePopoverKey: activeCitationPopoverKey,
+                            onTogglePopover: setActiveCitationPopoverKey,
+                            onOpenExternalUrl: (url) => ipcBridge.openExternalUrl(url),
+                          })}
                         </div>
                       ) : (
-                        renderCalmLegalContent(effectiveMsgContent)
+                        renderCalmLegalContent(effectiveMsgContent, {
+                          msgId: msg.id,
+                          citationAudit,
+                          activePopoverKey: activeCitationPopoverKey,
+                          onTogglePopover: setActiveCitationPopoverKey,
+                          onOpenExternalUrl: (url) => ipcBridge.openExternalUrl(url),
+                        })
                       )}
                     </div>
                   </div>
@@ -2902,6 +3535,18 @@ export const App: React.FC = () => {
             onNewIssue={() => openNewIssueDialog({ matter: activeMatter })}
             onMergeBackIssue={handleMergeBackIssue}
             onSynthesizeMasterBrief={handleSynthesizeMasterBrief}
+            latestReviewIncomplete={Boolean(
+              visibleMessages
+                .filter((m) => m.role === 'assistant')
+                .slice(-1)[0]
+                ?.adversarialReviews.some(
+                  (r) =>
+                    r.status === 'ERROR' ||
+                    r.verdict === 'ERROR' ||
+                    r.status === 'SKIPPED' ||
+                    r.verdict === 'SKIPPED'
+                )
+            )}
           />
         </>
       )}

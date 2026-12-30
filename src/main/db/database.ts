@@ -5,9 +5,11 @@ import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
 import {
   AdversarialConfig,
   AdversarialReviewMode,
+  AdversarialReviewRecord,
   AncillaryModelRegistryState,
   AntigravityAuthMethod,
   ChronologyFact,
+  CitationAuditEntry,
   ClaudeIdleCompactionMode,
   CustomLegalMcpServer,
   DocumentCategory,
@@ -28,6 +30,7 @@ import {
   RouteTier,
   RoutingDecisionLog,
   SystemPromptSettings,
+  ToolCallRecord,
   UpdateMatterPayload,
 } from '../../shared/types';
 import { CliAgentDriverManager } from '../agent/providers/CliAgentDriverManager';
@@ -314,12 +317,19 @@ export class LegalDatabase {
         assembled_system_prompt_snapshot TEXT,
         tool_calls_json TEXT NOT NULL,
         adversarial_reviews_json TEXT NOT NULL,
+        citation_audit_json TEXT,
         revision_rounds_completed INTEGER DEFAULT 0,
         duration_ms INTEGER,
         route_tier TEXT,
         routing_log_id TEXT,
         pii_audit_json TEXT,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS citation_cache (
+        cache_key TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        cached_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS key_value_settings (
@@ -449,6 +459,9 @@ export class LegalDatabase {
       }
       if (!refreshedCols.includes('duration_ms')) {
         this.db.run('ALTER TABLE messages ADD COLUMN duration_ms INTEGER;');
+      }
+      if (!refreshedCols.includes('citation_audit_json')) {
+        this.db.run('ALTER TABLE messages ADD COLUMN citation_audit_json TEXT;');
       }
 
       const mattersInfo = this.db.exec('PRAGMA table_info(matters)');
@@ -1331,6 +1344,9 @@ export class LegalDatabase {
           : undefined,
         toolCalls: JSON.parse(String(r.tool_calls_json || '[]')),
         adversarialReviews: JSON.parse(String(r.adversarial_reviews_json || '[]')),
+        citationAudit: r.citation_audit_json
+          ? (JSON.parse(String(r.citation_audit_json)) as CitationAuditEntry[])
+          : undefined,
         revisionRoundsCompleted: Number(r.revision_rounds_completed ?? 0),
         durationMs:
           r.duration_ms !== null && r.duration_ms !== undefined
@@ -1346,14 +1362,67 @@ export class LegalDatabase {
     return messages;
   }
 
+  getMessage(messageId: string): LegalMessage | null {
+    const stmt = this.db.prepare('SELECT * FROM messages WHERE id = ?');
+    stmt.bind([messageId]);
+    if (!stmt.step()) {
+      stmt.free();
+      return null;
+    }
+    const r = stmt.getAsObject() as Record<string, unknown>;
+    stmt.free();
+    const rawContent = String(r.content ?? '');
+    const initialDraft = r.initial_draft_before_review
+      ? String(r.initial_draft_before_review)
+      : undefined;
+    const effectiveContent =
+      r.role === 'assistant' && !rawContent.trim() && initialDraft
+        ? initialDraft
+        : rawContent;
+    return {
+      id: String(r.id),
+      matterId: String(r.matter_id),
+      issueId: r.issue_id ? String(r.issue_id) : undefined,
+      role: r.role as 'user' | 'assistant',
+      content: effectiveContent,
+      category: (r.category ? String(r.category) : undefined) as LegalMessage['category'],
+      isEditedByAttorney: Boolean(r.is_edited),
+      initialDraftBeforeReview: initialDraft,
+      primaryProvider: r.primary_provider
+        ? (String(r.primary_provider) as LLMProviderId)
+        : undefined,
+      primaryModel: r.primary_model ? String(r.primary_model) : undefined,
+      reviewModeUsed: r.review_mode_used
+        ? (String(r.review_mode_used) as LegalMessage['reviewModeUsed'])
+        : undefined,
+      assembledSystemPromptSnapshot: r.assembled_system_prompt_snapshot
+        ? String(r.assembled_system_prompt_snapshot)
+        : undefined,
+      toolCalls: JSON.parse(String(r.tool_calls_json || '[]')),
+      adversarialReviews: JSON.parse(String(r.adversarial_reviews_json || '[]')),
+      citationAudit: r.citation_audit_json
+        ? (JSON.parse(String(r.citation_audit_json)) as CitationAuditEntry[])
+        : undefined,
+      revisionRoundsCompleted: Number(r.revision_rounds_completed ?? 0),
+      durationMs:
+        r.duration_ms !== null && r.duration_ms !== undefined
+          ? Number(r.duration_ms)
+          : undefined,
+      routeTier: r.route_tier ? (String(r.route_tier) as RouteTier) : undefined,
+      routingLogId: r.routing_log_id ? String(r.routing_log_id) : undefined,
+      piiAudit: r.pii_audit_json ? JSON.parse(String(r.pii_audit_json)) : undefined,
+      createdAt: String(r.created_at),
+    };
+  }
+
   insertMessage(msg: LegalMessage, flush = true): LegalMessage {
     this.db.run(
       `INSERT OR REPLACE INTO messages (
         id, matter_id, issue_id, role, content, category, is_edited, initial_draft_before_review,
         primary_provider, primary_model, review_mode_used,
-        assembled_system_prompt_snapshot, tool_calls_json, adversarial_reviews_json,
+        assembled_system_prompt_snapshot, tool_calls_json, adversarial_reviews_json, citation_audit_json,
         revision_rounds_completed, duration_ms, route_tier, routing_log_id, pii_audit_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         msg.id,
         msg.matterId,
@@ -1369,6 +1438,7 @@ export class LegalDatabase {
         msg.assembledSystemPromptSnapshot ?? null,
         JSON.stringify(msg.toolCalls ?? []),
         JSON.stringify(msg.adversarialReviews ?? []),
+        msg.citationAudit ? JSON.stringify(msg.citationAudit) : null,
         msg.revisionRoundsCompleted ?? 0,
         msg.durationMs ?? null,
         msg.routeTier ?? null,
@@ -1379,6 +1449,79 @@ export class LegalDatabase {
     );
     if (flush) this.persist();
     return msg;
+  }
+
+  updateMessageReviewState(
+    messageId: string,
+    updates: {
+      adversarialReviews: AdversarialReviewRecord[];
+      citationAudit?: CitationAuditEntry[];
+      toolCalls?: ToolCallRecord[];
+    },
+    flush = true
+  ): LegalMessage | null {
+    const existing = this.getMessage(messageId);
+    if (!existing) return null;
+    const next: LegalMessage = {
+      ...existing,
+      adversarialReviews: updates.adversarialReviews,
+      ...(updates.citationAudit !== undefined
+        ? { citationAudit: updates.citationAudit }
+        : {}),
+      ...(updates.toolCalls !== undefined ? { toolCalls: updates.toolCalls } : {}),
+    };
+    this.db.run(
+      `UPDATE messages
+       SET adversarial_reviews_json = ?,
+           citation_audit_json = ?,
+           tool_calls_json = ?
+       WHERE id = ?`,
+      [
+        JSON.stringify(next.adversarialReviews ?? []),
+        next.citationAudit ? JSON.stringify(next.citationAudit) : null,
+        JSON.stringify(next.toolCalls ?? []),
+        messageId,
+      ]
+    );
+    if (flush) this.persist();
+    return next;
+  }
+
+  getCitationCache<T>(
+    cacheKey: string,
+    maxAgeMs = 7 * 24 * 60 * 60 * 1000
+  ): T | null {
+    try {
+      const stmt = this.db.prepare(
+        'SELECT payload_json, cached_at FROM citation_cache WHERE cache_key = ?'
+      );
+      stmt.bind([cacheKey]);
+      if (!stmt.step()) {
+        stmt.free();
+        return null;
+      }
+      const r = stmt.getAsObject() as { payload_json?: string; cached_at?: string };
+      stmt.free();
+      if (!r.payload_json || !r.cached_at) return null;
+      const age = Date.now() - new Date(String(r.cached_at)).getTime();
+      if (!Number.isFinite(age) || age > maxAgeMs) return null;
+      return JSON.parse(String(r.payload_json)) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  setCitationCache<T>(cacheKey: string, payload: T, flush = true): void {
+    try {
+      this.db.run(
+        `INSERT OR REPLACE INTO citation_cache (cache_key, payload_json, cached_at)
+         VALUES (?, ?, ?)`,
+        [cacheKey, JSON.stringify(payload), new Date().toISOString()]
+      );
+      if (flush) this.persist();
+    } catch {
+      // Cache writes are best-effort
+    }
   }
 
   updateMessageContent(
@@ -1422,6 +1565,9 @@ export class LegalDatabase {
       adversarialReviews: r.adversarial_reviews_json
         ? JSON.parse(String(r.adversarial_reviews_json))
         : [],
+      citationAudit: r.citation_audit_json
+        ? (JSON.parse(String(r.citation_audit_json)) as CitationAuditEntry[])
+        : undefined,
       revisionRoundsCompleted: Number(r.revision_rounds_completed || 0),
       durationMs:
         r.duration_ms !== null && r.duration_ms !== undefined

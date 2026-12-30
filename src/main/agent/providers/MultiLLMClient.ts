@@ -72,6 +72,107 @@ export class MultiLLMClient {
     return Boolean(key && key.trim().length > 0);
   }
 
+  buildCliMcpInjection(baseCli: 'agy-acp' | 'codex-cli' | 'claude-cli'): {
+    claudeMcpConfigJson?: string;
+    codexConfigFlags?: string[];
+    courtlistenerToken?: string;
+  } {
+    const courtlistenerToken = this.db.getCourtListenerToken() || undefined;
+    const enabledCustomServers = this.db
+      .listCustomMcpServers()
+      .filter((s) => s.enabled);
+
+    const escapeTomlString = (val: string): string =>
+      JSON.stringify(String(val));
+    const sanitizeTomlKey = (raw: string): string =>
+      raw
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'custom_mcp';
+
+    if (baseCli === 'claude-cli') {
+      const mcpServers: Record<
+        string,
+        { command: string; args: string[]; env?: Record<string, string> }
+      > = {
+        courtlistener: {
+          command: 'npx',
+          args: ['-y', 'courtlistener-mcp'],
+          ...(courtlistenerToken
+            ? { env: { COURTLISTENER_API_TOKEN: courtlistenerToken } }
+            : {}),
+        },
+      };
+
+      for (const srv of enabledCustomServers) {
+        if (srv.targetDriver === 'all' || srv.targetDriver === 'claudeAgent') {
+          mcpServers[srv.id] = {
+            command: srv.command,
+            args: Array.isArray(srv.args) ? srv.args : [],
+            ...(srv.env && Object.keys(srv.env).length > 0
+              ? { env: srv.env }
+              : {}),
+          };
+        }
+      }
+
+      return {
+        claudeMcpConfigJson: JSON.stringify({ mcpServers }),
+        ...(courtlistenerToken ? { courtlistenerToken } : {}),
+      };
+    }
+
+    if (baseCli === 'codex-cli') {
+      const codexConfigFlags: string[] = [
+        '--config',
+        `mcp_servers.courtlistener.command=${escapeTomlString('npx')}`,
+        '--config',
+        `mcp_servers.courtlistener.args=[${escapeTomlString('-y')},${escapeTomlString('courtlistener-mcp')}]`,
+      ];
+      if (courtlistenerToken) {
+        codexConfigFlags.push(
+          '--config',
+          `mcp_servers.courtlistener.env.COURTLISTENER_API_TOKEN=${escapeTomlString(courtlistenerToken)}`
+        );
+      }
+
+      for (const srv of enabledCustomServers) {
+        if (srv.targetDriver === 'all' || srv.targetDriver === 'codex') {
+          const key = sanitizeTomlKey(srv.id || srv.name);
+          const argsToml = (Array.isArray(srv.args) ? srv.args : [])
+            .map(escapeTomlString)
+            .join(',');
+          codexConfigFlags.push(
+            '--config',
+            `mcp_servers.${key}.command=${escapeTomlString(srv.command)}`,
+            '--config',
+            `mcp_servers.${key}.args=[${argsToml}]`
+          );
+          if (srv.env) {
+            for (const [envKey, envVal] of Object.entries(srv.env)) {
+              if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(envKey)) {
+                codexConfigFlags.push(
+                  '--config',
+                  `mcp_servers.${key}.env.${envKey}=${escapeTomlString(envVal)}`
+                );
+              }
+            }
+          }
+        }
+      }
+
+      return {
+        codexConfigFlags,
+        ...(courtlistenerToken ? { courtlistenerToken } : {}),
+      };
+    }
+
+    return {
+      ...(courtlistenerToken ? { courtlistenerToken } : {}),
+    };
+  }
+
   async generateText(req: LLMCompletionRequest): Promise<{
     text: string;
     usedLiveApi: boolean;
@@ -102,6 +203,7 @@ export class MultiLLMClient {
           this.db.getDecryptedApiKey(baseCli) ||
           undefined;
         try {
+          const mcpInjection = this.buildCliMcpInjection(baseCli);
           const cliText = await CliAgentDriverManager.runCliTurn({
             providerId: baseCli,
             model: effectiveCliModel,
@@ -114,6 +216,7 @@ export class MultiLLMClient {
             homePath: overrides?.homePath,
             shadowHomePath: overrides?.shadowHomePath,
             environmentVars: overrides?.environmentVars,
+            mcpInjection,
           });
           return {
             text: cliText,

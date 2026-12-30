@@ -281,9 +281,66 @@ export interface ToolCallRecord {
   status: 'running' | 'completed' | 'error';
 }
 
+export type CitationKind = 'CASE' | 'STATUTE' | 'RULE' | 'CONSTITUTION';
+
+export type CitationExistenceStatus =
+  | 'VERIFIED'
+  | 'VERIFIED_LOCAL_CORPUS'
+  | 'NOT_FOUND'
+  | 'AMBIGUOUS'
+  | 'OFFLINE_UNCHECKED';
+
+export type CitationHoldingMatch =
+  | 'SUPPORTS_HOLDING'
+  | 'DISSENT_OR_CONCURRENCE_ONLY'
+  | 'OVERSTATED_OR_DISTINGUISHABLE'
+  | 'MISQUOTED'
+  | 'UNVERIFIED';
+
+export type OpinionSegmentRole =
+  | 'MAJORITY_OR_LEAD'
+  | 'PLURALITY'
+  | 'CONCURRENCE'
+  | 'CONCURRENCE_IN_PART'
+  | 'DISSENT'
+  | 'COMBINED_UNSPLIT'
+  | 'LOCAL_CORPUS'
+  | 'UNKNOWN';
+
+export interface CitationAuditEntry {
+  id: string;
+  rawCitation: string;
+  normalizedCitation: string;
+  citationKind: CitationKind;
+  draftCaseName?: string;
+  draftProposition: string;
+  draftQuotes?: string[];
+  pinpoint?: string;
+  // Axis 1: Authority Exists
+  existenceStatus: CitationExistenceStatus;
+  existenceDetail: string;
+  canonicalCaseName?: string;
+  court?: string;
+  year?: string;
+  clusterId?: number;
+  courtListenerUrl?: string;
+  caseNameMismatch?: boolean;
+  localSourceBates?: string;
+  // Axis 2: Holding & Context Match
+  holdingMatch: CitationHoldingMatch;
+  matchedOpinionRole: OpinionSegmentRole;
+  matchedOpinionAuthor?: string;
+  holdingRationale: string;
+  supportingExcerpt?: string;
+  quoteMatchLocation?: OpinionSegmentRole | 'NOT_FOUND_IN_OPINION' | 'NO_QUOTE';
+  opinionBreakdownSummary?: string;
+  verifiedAt: string;
+}
+
 export interface AdversarialObjection {
   category:
     | 'UNVERIFIED_CITATION'
+    | 'HOLDING_MISMATCH'
     | 'RECORD_MISMATCH'
     | 'LOGICAL_GAP'
     | 'DRAFTING_RISK'
@@ -301,10 +358,12 @@ export interface AdversarialReviewRecord {
   criticTitle: string;
   provider: LLMProviderId;
   model: string;
-  verdict: 'APPROVE' | 'REVISE';
+  status?: 'COMPLETED' | 'ERROR' | 'SKIPPED';
+  verdict: 'APPROVE' | 'REVISE' | 'ERROR' | 'SKIPPED';
   severity: 'NONE' | 'LOW' | 'MEDIUM' | 'CRITICAL';
   objections: AdversarialObjection[];
   dissentingConsiderations: string;
+  errorMessage?: string;
   createdAt: string;
 }
 
@@ -323,6 +382,7 @@ export interface LegalMessage {
   assembledSystemPromptSnapshot?: string;
   toolCalls: ToolCallRecord[];
   adversarialReviews: AdversarialReviewRecord[];
+  citationAudit?: CitationAuditEntry[];
   revisionRoundsCompleted?: number;
   durationMs?: number;
   routeTier?: RouteTier;
@@ -338,6 +398,7 @@ export type AgentLoopPhase =
   | 'assembling_prompt'
   | 'executing_tools'
   | 'drafting_primary'
+  | 'verifying_citations'
   | 'adversarial_review'
   | 'revising_after_critique'
   | 'completed'

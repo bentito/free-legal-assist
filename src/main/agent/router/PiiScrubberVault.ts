@@ -549,7 +549,7 @@ export class PiiScrubberVault {
     working = working.replace(
       /\b(?:DL|Driver'?s License)[:#\s]+([A-Z0-9]{6,12})\b/gi,
       (full, dlMatch: string) => {
-        if (this.isAllowlisted(dlMatch)) return full;
+        if (!/\d/.test(dlMatch) || this.isAllowlisted(dlMatch)) return full;
         const token = this.registerMapping(dlMatch, 'DRIVER_LICENSE', 'DL_NUMBER');
         return full.replace(dlMatch, token);
       }
@@ -559,7 +559,7 @@ export class PiiScrubberVault {
     working = working.replace(
       /\b(?:MRN|Medical Record|Policy|Claim|Invoice|Case File)[:#\s]+([A-Z0-9-]{5,18})\b/gi,
       (full, idMatch: string) => {
-        if (this.isAllowlisted(idMatch)) return full;
+        if (!/\d/.test(idMatch) || this.isAllowlisted(idMatch)) return full;
         const token = this.registerMapping(idMatch, 'CONFIDENTIAL_TERM', 'RECORD_ID');
         return full.replace(idMatch, token);
       }
