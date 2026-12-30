@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
@@ -603,7 +604,7 @@ export class LegalDatabase {
     });
     if (!candidate) return null;
     return {
-      id: 'caption-opposing-1',
+      id: `caption-${crypto.createHash('sha1').update(candidate.toLowerCase()).digest('hex').slice(0, 10)}`,
       name: candidate,
       category: 'OPPOSING_PARTY',
       mode: 'redact',
@@ -652,21 +653,23 @@ export class LegalDatabase {
     return matters.find((m) => m.id === matterId) ?? matters[0] ?? null;
   }
 
-  insertMatter(matter: Matter, flush = true): Matter {
+  insertMatter(matter: Matter, flush = true, autoExtractCaption = true): Matter {
     const existingRoster = Array.isArray(matter.confidentialEntities)
       ? [...matter.confidentialEntities]
       : [];
-    const captionEntity = this.extractCaptionOpposingParty(
-      matter.name,
-      matter.clientName
-    );
-    if (
-      captionEntity &&
-      !existingRoster.some(
-        (e) => e.name.trim().toLowerCase() === captionEntity.name.trim().toLowerCase()
-      )
-    ) {
-      existingRoster.push(captionEntity);
+    if (autoExtractCaption) {
+      const captionEntity = this.extractCaptionOpposingParty(
+        matter.name,
+        matter.clientName
+      );
+      if (
+        captionEntity &&
+        !existingRoster.some(
+          (e) => e.name.trim().toLowerCase() === captionEntity.name.trim().toLowerCase()
+        )
+      ) {
+        existingRoster.push(captionEntity);
+      }
     }
 
     const toStore: Matter = {
@@ -703,19 +706,45 @@ export class LegalDatabase {
     const existing = this.getMatter(payload.matterId);
     if (!existing) return null;
     const isSettled = payload.settled !== undefined ? payload.settled : existing.settled;
+    const nextName = payload.name.trim() || existing.name;
+    const nextClientName = payload.clientName.trim() || existing.clientName;
+    const nameChanged = nextName !== existing.name;
+    let nextConfidentialEntities =
+      payload.confidentialEntities !== undefined
+        ? [...payload.confidentialEntities]
+        : existing.confidentialEntities
+          ? [...existing.confidentialEntities]
+          : undefined;
+
+    if (nameChanged) {
+      const oldCaption = this.extractCaptionOpposingParty(existing.name, existing.clientName);
+      const newCaption = this.extractCaptionOpposingParty(nextName, nextClientName);
+      if (
+        newCaption &&
+        newCaption.name.trim().toLowerCase() !== oldCaption?.name.trim().toLowerCase()
+      ) {
+        const list = nextConfidentialEntities ? [...nextConfidentialEntities] : [];
+        if (
+          !list.some(
+            (e) => e.name.trim().toLowerCase() === newCaption.name.trim().toLowerCase()
+          )
+        ) {
+          list.push(newCaption);
+        }
+        nextConfidentialEntities = list;
+      }
+    }
+
     const updated: Matter = {
       ...existing,
-      name: payload.name.trim() || existing.name,
-      clientName: payload.clientName.trim() || existing.clientName,
+      name: nextName,
+      clientName: nextClientName,
       matterNumber: payload.matterNumber.trim() || existing.matterNumber,
       practiceArea: payload.practiceArea || existing.practiceArea,
       jurisdiction: payload.jurisdiction.trim() || existing.jurisdiction,
       citationStyle: payload.citationStyle.trim() || existing.citationStyle,
       folderPath: payload.folderPath.trim() || existing.folderPath,
-      confidentialEntities:
-        payload.confidentialEntities !== undefined
-          ? payload.confidentialEntities
-          : existing.confidentialEntities,
+      confidentialEntities: nextConfidentialEntities,
       settled: isSettled,
       settledAt:
         payload.settled === true
@@ -725,7 +754,7 @@ export class LegalDatabase {
           : existing.settledAt,
       updatedAt: new Date().toISOString(),
     };
-    return this.insertMatter(updated, true);
+    return this.insertMatter(updated, true, false);
   }
 
   getMatterPiiVaultCipher(matterId: string): string | null {
@@ -793,6 +822,27 @@ export class LegalDatabase {
       `matter_pii_vault_${matterId}`,
     ]);
     this.db.run('DELETE FROM matters WHERE id = ?', [matterId]);
+
+    try {
+      const jsonlPath = path.join(this.storageDir, 'logs', 'routing-decisions.jsonl');
+      if (fs.existsSync(jsonlPath)) {
+        const raw = fs.readFileSync(jsonlPath, 'utf8');
+        const kept = raw
+          .split(/\r?\n/)
+          .filter((line) => line.trim().length > 0)
+          .filter((line) => {
+            try {
+              const parsed = JSON.parse(line) as { matterId?: string };
+              return parsed.matterId !== matterId;
+            } catch {
+              return true;
+            }
+          });
+        fs.writeFileSync(jsonlPath, kept.length > 0 ? `${kept.join('\n')}\n` : '', 'utf8');
+      }
+    } catch {
+      // Best-effort JSONL scrub
+    }
 
     const remaining = this.listMatters();
     const nextActiveMatterId = remaining.length > 0 ? remaining[0].id : '';

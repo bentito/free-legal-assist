@@ -11,6 +11,7 @@ export interface TokenizerChunk {
 interface RawTokenizerJson {
   normalizer?: {
     lowercase?: boolean;
+    strip_accents?: boolean | null;
   };
   model?: {
     vocab?: Record<string, number>;
@@ -52,6 +53,7 @@ function isCjkChar(cp: number): boolean {
 export class WordPieceTokenizer {
   private vocab: Map<string, number>;
   private lowercase: boolean;
+  private stripAccents: boolean;
   private unkTokenId: number;
   private clsTokenId: number;
   private sepTokenId: number;
@@ -65,6 +67,7 @@ export class WordPieceTokenizer {
     }
     this.vocab = new Map(Object.entries(raw.model.vocab));
     this.lowercase = raw.normalizer?.lowercase !== false;
+    this.stripAccents = raw.normalizer?.strip_accents ?? this.lowercase;
     this.continuingPrefix = raw.model.continuing_subword_prefix || '##';
     this.maxInputCharsPerWord = raw.model.max_input_chars_per_word || 100;
 
@@ -115,14 +118,33 @@ export class WordPieceTokenizer {
     origStart: number,
     origEnd: number
   ): Array<{ id: number; start: number; end: number }> {
-    const normalized = this.lowercase ? rawWord.toLowerCase() : rawWord;
+    const normChars: string[] = [];
+    const charStarts: number[] = [];
+    const charEnds: number[] = [];
+
+    for (let i = 0; i < rawWord.length; ) {
+      const cp = rawWord.codePointAt(i) ?? 0;
+      const charLen = cp > 0xffff ? 2 : 1;
+      let piece = rawWord.slice(i, i + charLen);
+      if (this.lowercase) {
+        piece = piece.toLowerCase();
+      }
+      if (this.stripAccents) {
+        piece = piece.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      }
+      for (let j = 0; j < piece.length; j++) {
+        normChars.push(piece[j]);
+        charStarts.push(origStart + i);
+        charEnds.push(origStart + i + charLen);
+      }
+      i += charLen;
+    }
+
+    const normalized = normChars.join('');
     if (normalized.length === 0) return [];
     if (normalized.length > this.maxInputCharsPerWord) {
       return [{ id: this.unkTokenId, start: origStart, end: origEnd }];
     }
-
-    // Track char offset carefully; for lowercase length shifts (rare Unicode chars), fall back cleanly to whole word span
-    const safeOffsetMapping = normalized.length === rawWord.length;
 
     const subTokens: Array<{ id: number; start: number; end: number }> = [];
     let start = 0;
@@ -146,8 +168,8 @@ export class WordPieceTokenizer {
 
       subTokens.push({
         id: foundId,
-        start: safeOffsetMapping ? origStart + start : origStart,
-        end: safeOffsetMapping ? origStart + end : origEnd,
+        start: charStarts[start],
+        end: charEnds[end - 1],
       });
       start = end;
     }

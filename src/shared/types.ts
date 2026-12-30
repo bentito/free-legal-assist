@@ -565,7 +565,10 @@ export interface PreDispatchReviewPayload {
   rawUserPrompt: string;
   scrubbedPrompt: string;
   scrubbedSystemPrompt: string;
+  scrubbedCitationAuditorSystemPrompt?: string;
+  scrubbedOpposingCounselSystemPrompt?: string;
   scrubbedCorpusPreview: string;
+  scrubbedCorpusTotalChars?: number;
   selectedTier: RouteTier;
   selectedProvider: LLMProviderId;
   selectedModel: string;

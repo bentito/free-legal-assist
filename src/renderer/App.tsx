@@ -517,6 +517,31 @@ export const App: React.FC = () => {
   const [preDispatchSaveToMatter, setPreDispatchSaveToMatter] = useState(true);
   const [preDispatchShowSystemPrompt, setPreDispatchShowSystemPrompt] = useState(false);
 
+  const toConfidentialEntityCategory = (cat: string): ConfidentialEntityCategory => {
+    switch (cat) {
+      case 'ADDRESS':
+        return 'LOCATION';
+      case 'DOB':
+        return 'DATE';
+      case 'FINANCIAL_ACCOUNT':
+        return 'FINANCIAL';
+      case 'CLIENT_NAME':
+      case 'OPPOSING_PARTY':
+      case 'WITNESS_NAME':
+      case 'OFFICER_NAME':
+      case 'JUDGE_NAME':
+      case 'ORGANIZATION':
+      case 'LOCATION':
+      case 'DATE':
+      case 'FINANCIAL':
+      case 'DOCKET_ID':
+      case 'CONFIDENTIAL_TERM':
+        return cat;
+      default:
+        return 'CONFIDENTIAL_TERM';
+    }
+  };
+
   // Case Issues, Master Brief Synthesis & Folder Auto-Sync state
   const [showNewIssueModal, setShowNewIssueModal] = useState(false);
   const [newIssueTargetMatterId, setNewIssueTargetMatterId] = useState<string>('');
@@ -2372,7 +2397,7 @@ export const App: React.FC = () => {
                                   ? 'Frontier Reasoning'
                                   : msg.routeTier === 'FAST_ECONOMY'
                                     ? 'Fast Economy'
-                                    : 'Local Preview'}
+                                    : 'Standard Routing'}
                               </span>
                             )}
                           </div>
@@ -3860,6 +3885,8 @@ export const App: React.FC = () => {
                           overridePrimaryModel: turnModel,
                         });
                         if (preview.requiresApproval) {
+                          setPreDispatchNewTerm('');
+                          setPreDispatchShowSystemPrompt(false);
                           setPendingPreDispatch({
                             payload: preview,
                             extraEntities: [],
@@ -3960,11 +3987,16 @@ export const App: React.FC = () => {
                                       {
                                         id: `allow-${Date.now()}-${idx}`,
                                         name: entry.localValue,
-                                        category: (entry.category as ConfidentialEntityCategory) || 'CONFIDENTIAL_TERM',
+                                        category: toConfidentialEntityCategory(entry.category),
                                         mode: 'allow',
                                         source: 'manual',
                                       },
                                     ];
+                                    const nextExtras = pendingPreDispatch.extraEntities.filter(
+                                      (e) =>
+                                        e.name.trim().toLowerCase() !==
+                                        entry.localValue.trim().toLowerCase()
+                                    );
                                     setIsPreparingPreDispatch(true);
                                     try {
                                       const updated = await ipcBridge.updateMatter({
@@ -3989,12 +4021,15 @@ export const App: React.FC = () => {
                                           pendingPreDispatch.overridePracticeArea || turnPracticeArea,
                                         overridePrimaryProvider: turnProvider,
                                         overridePrimaryModel: turnModel,
-                                        extraConfidentialEntities: pendingPreDispatch.extraEntities,
+                                        extraConfidentialEntities: nextExtras,
                                       });
                                       setPendingPreDispatch({
                                         ...pendingPreDispatch,
                                         payload: reScrubbed,
+                                        extraEntities: nextExtras,
                                       });
+                                    } catch (err) {
+                                      alert(`Allowlist Update Error: ${(err as Error).message}`);
                                     } finally {
                                       setIsPreparingPreDispatch(false);
                                     }
@@ -4066,11 +4101,23 @@ export const App: React.FC = () => {
                         mode: 'redact',
                         source: 'manual',
                       };
-                      const nextExtras = [...pendingPreDispatch.extraEntities, newEntity];
+                      const normalizedNew = newTerm.toLowerCase();
+                      const nextExtras = [
+                        ...pendingPreDispatch.extraEntities.filter(
+                          (e) => e.name.trim().toLowerCase() !== normalizedNew
+                        ),
+                        newEntity,
+                      ];
                       setIsPreparingPreDispatch(true);
                       try {
                         if (preDispatchSaveToMatter) {
                           const currentRoster = activeMatter.confidentialEntities ?? [];
+                          const nextRoster = [
+                            ...currentRoster.filter(
+                              (e) => e.name.trim().toLowerCase() !== normalizedNew
+                            ),
+                            newEntity,
+                          ];
                           const updated = await ipcBridge.updateMatter({
                             matterId: activeMatter.id,
                             name: activeMatter.name,
@@ -4080,7 +4127,7 @@ export const App: React.FC = () => {
                             jurisdiction: activeMatter.jurisdiction,
                             citationStyle: activeMatter.citationStyle,
                             folderPath: activeMatter.folderPath,
-                            confidentialEntities: [...currentRoster, newEntity],
+                            confidentialEntities: nextRoster,
                             settled: activeMatter.settled,
                           });
                           setState(updated);
@@ -4102,6 +4149,8 @@ export const App: React.FC = () => {
                           payload: reScrubbed,
                           extraEntities: nextExtras,
                         });
+                      } catch (err) {
+                        alert(`Redaction Re-Scrub Error: ${(err as Error).message}`);
                       } finally {
                         setIsPreparingPreDispatch(false);
                       }
@@ -4142,14 +4191,49 @@ export const App: React.FC = () => {
                   </span>
                 </button>
                 {preDispatchShowSystemPrompt && (
-                  <div className="mt-2 space-y-2">
-                    <pre className="p-3 rounded-lg bg-[#09090b] border border-white/[0.08] font-mono text-[10.5px] text-zinc-300 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
-                      {pendingPreDispatch.payload.scrubbedSystemPrompt}
-                    </pre>
-                    {pendingPreDispatch.payload.scrubbedCorpusPreview && (
-                      <pre className="p-3 rounded-lg bg-[#09090b] border border-white/[0.08] font-mono text-[10.5px] text-zinc-400 whitespace-pre-wrap break-words max-h-36 overflow-y-auto">
-                        {pendingPreDispatch.payload.scrubbedCorpusPreview}
+                  <div className="mt-2 space-y-2.5">
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Primary System Instructions
+                      </div>
+                      <pre className="p-3 rounded-lg bg-[#09090b] border border-white/[0.08] font-mono text-[10.5px] text-zinc-300 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                        {pendingPreDispatch.payload.scrubbedSystemPrompt}
                       </pre>
+                    </div>
+                    {pendingPreDispatch.payload.scrubbedCitationAuditorSystemPrompt && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                          Citation Auditor Critic System Instructions
+                        </div>
+                        <pre className="p-3 rounded-lg bg-[#09090b] border border-white/[0.08] font-mono text-[10.5px] text-zinc-300 whitespace-pre-wrap break-words max-h-36 overflow-y-auto">
+                          {pendingPreDispatch.payload.scrubbedCitationAuditorSystemPrompt}
+                        </pre>
+                      </div>
+                    )}
+                    {pendingPreDispatch.payload.scrubbedOpposingCounselSystemPrompt && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                          Opposing Counsel Critic System Instructions
+                        </div>
+                        <pre className="p-3 rounded-lg bg-[#09090b] border border-white/[0.08] font-mono text-[10.5px] text-zinc-300 whitespace-pre-wrap break-words max-h-36 overflow-y-auto">
+                          {pendingPreDispatch.payload.scrubbedOpposingCounselSystemPrompt}
+                        </pre>
+                      </div>
+                    )}
+                    {pendingPreDispatch.payload.scrubbedCorpusPreview && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                          Exhibit & Tool Context Sent to Cloud
+                          {typeof pendingPreDispatch.payload.scrubbedCorpusTotalChars === 'number' &&
+                          pendingPreDispatch.payload.scrubbedCorpusTotalChars >
+                            pendingPreDispatch.payload.scrubbedCorpusPreview.length
+                            ? ` (showing first ${pendingPreDispatch.payload.scrubbedCorpusPreview.length.toLocaleString()} of ${pendingPreDispatch.payload.scrubbedCorpusTotalChars.toLocaleString()} chars)`
+                            : ''}
+                        </div>
+                        <pre className="p-3 rounded-lg bg-[#09090b] border border-white/[0.08] font-mono text-[10.5px] text-zinc-400 whitespace-pre-wrap break-words max-h-48 overflow-y-auto">
+                          {pendingPreDispatch.payload.scrubbedCorpusPreview}
+                        </pre>
+                      </div>
                     )}
                   </div>
                 )}

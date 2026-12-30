@@ -11,10 +11,10 @@
 3. **Re-Visiting, Editing & Deleting Matter / Docket Settings**: Lawyers can revisit and update any Matter's settings at any time by **right-clicking** the Matter in the left sidebar (or clicking the **Settings gear icon** on the Matter card or top header bar) to open the **Matter Settings Dialog** and edit the **Matter/Case Name**, **Docket ID / Matter Number**, **Client / Defendant Name**, **Governing Jurisdiction & Forum**, **Citation Style**, **Default Task Persona**, and **Local Folder Path**, or permanently delete a Matter through a **Confirm Permanent Matter Deletion** dialog.
 4. **Separation of Concerns: Agent-Native MCP Toolsets**: Model Context Protocol (MCP) tooling is fundamentally a capability and function of the agents (e.g., Anthropic Claude Code, OpenAI Codex, Antigravity ACP), which natively configure, authenticate, and run their own MCP servers (such as CourtListener, PACER/RECAP, or custom bar citators). LexHarness intentionally avoids centrally managing, configuring, or hosting MCP servers on their behalf, preserving agent autonomy while focusing the harness on client privilege, matter evidence isolation, and multi-LLM adversarial review.
 5. **Default Multi-LLM Adversarial Review Gate**: Before any final answer or drafted legal artifact is presented to the user, the local agent loop automatically intercepts the candidate output and routes it in parallel through independent reviewer models (e.g., Anthropic Claude as Primary Defense/Lead Counsel, Google Gemini 2.5 Pro as **Citation & Record Auditor**, and OpenAI o3-mini / GPT-4o as **Adversarial Opposing Counsel / State's Attorney & Trial Judge Critic**) to catch unsupported citations, record mismatches, constitutional/procedural omissions, and drafting risks, forcing an automatic revision pass when material objections are raised.
-6. **Phase 2 — Embedded In-Process ONNX Model Router, Privileged PII Scrubbing Gateway & Decision Debug Logger**: An embedded, zero-dependency local runtime powered by **ONNX Runtime (`onnxruntime-node`)** that runs directly within the Electron Main Process:
-   - **Always-On by Default**: Every turn automatically evaluates request complexity to route mechanical/procedural queries to fast/economy models and high-stakes legal arguments to frontier reasoning models, controlling costs without manual user friction.
-   - **Privileged PII Scrubbing & Reversible Pseudonymization**: Pairs deterministic Matter Roster matching with an embedded quantized ONNX NER model to strip confidential identifiers before cloud dispatch, re-hydrating original client names locally upon response return.
-   - **Routing Decision Debug Mode & Structured Telemetry**: A comprehensive debug logging subsystem that captures detailed decision metrics (intent classification logits, complexity scores, detected PII entities, selected tier, and cost delta) to structured JSONL logs and an in-app diagnostic drawer.
+6. **Phase 2 — Built-In On-Device ONNX PII Engine, Deterministic Two-Tier Routing & Sanitized Audit Logger**: Runs directly inside the Electron Main Process using prebuilt `onnxruntime-node` (CPU execution provider, pinned `bert-small-pii-detection-ONNX` INT8 model with SHA-256 verification—no Ollama, Python, or Docker installs):
+   - **Always-On Deterministic Smart Routing**: Evaluates request complexity using deterministic rules (`OnnxRouterEngine`) to route routine citation/procedural queries to `FAST_ECONOMY` and substantive motions/pleadings to `FRONTIER_REASONING`.
+   - **Fail-Closed Privileged PII Scrubbing & Reversible Pseudonymization**: Pairs deterministic Matter Roster matching, anti-mosaic regexes, and the pinned ONNX PII token-classification model to strip confidential identifiers before cloud dispatch (blocking dispatch if the engine fails to load), re-hydrating original names locally upon response return.
+   - **Sanitized Audit Logging & Inspector Drawer**: Persists full local audit records in SQLite for in-app inspection while stripping raw `localValue` identifiers before writing `<userData>/lexharness-data/logs/routing-decisions.jsonl` or exporting JSON compliance bundles.
 
 ---
 
@@ -38,7 +38,7 @@ flowchart TB
             IPC["Typed IPC Handlers (src/main/index.ts & src/preload/index.ts)"]
             Orchestrator["LegalAgentLoop (src/main/agent/LegalAgentLoop.ts)"]
             PromptAssembler["PromptAssembler (src/main/agent/PromptAssembler.ts)"]
-            RouterGateway["Phase 2: LocalPrivacyModelRouter (Embedded ONNX Classifier + PiiScrubberVault + DebugLogger)"]
+            RouterGateway["Phase 2: LocalPrivacyModelRouter (OnnxPiiClassifier + Deterministic Routing + PiiScrubberVault + DebugLogger)"]
             CliDrivers["CliAgentDriverManager (src/main/agent/providers/CliAgentDriverManager.ts)"]
             AdversarialEngine["AdversarialCoordinator (src/main/agent/AdversarialCoordinator.ts)"]
             LLMClient["MultiLLMClient (src/main/agent/providers/MultiLLMClient.ts)"]
@@ -215,10 +215,10 @@ While the harness does not proxy or host MCP servers, it **actively assures that
 
 ---
 
-### 7. Phase 2: Embedded In-Process ONNX Model Router, Privileged PII Scrubbing Gateway & Decision Debug Logger (`LocalPrivacyModelRouter`) [IMPLEMENTED & VERIFIED]
+### 7. Phase 2: Built-In On-Device ONNX PII Engine, Deterministic Smart Routing & Sanitized Audit Logger (`LocalPrivacyModelRouter`) [IMPLEMENTED & VERIFIED]
 
 > [!NOTE]
-> **Implementation Complete**: The embedded model router, PII scrubbing gateway, evidentiary allowlist (preserving citations, Bates stamps, and timestamps), dual persistence logger (SQLite + JSONL), and real-time debug inspector drawer are fully implemented and verified by 28 unit and integration tests.
+> **Implementation Complete**: The fail-closed pinned ONNX PII detection engine (`bert-small-pii-detection-ONNX` INT8 via `onnxruntime-node` CPU execution), anti-mosaic PII scrubbing vault, evidentiary allowlist (preserving citations, generic Bates stamps, and `H:M:S` timestamps), deterministic two-tier routing (`FAST_ECONOMY` / `FRONTIER_REASONING`), Pre-Dispatch Review Gate, sanitized JSONL/export logger, and real-time debug inspector drawer are fully implemented and verified by automated tests.
 
 > [!IMPORTANT]
 > **Attorney-Client Privilege, Fail-Closed PII Protection & Cost Governance**: Phase 2 introduces a **Built-In On-Device ONNX PII Redaction Engine** (`onnx-community/bert-small-pii-detection-ONNX` INT8 via `onnxruntime-node`, SHA-256 verified and bundled inside the installers—no Ollama, Python, or Docker installs) paired with **deterministic legal complexity routing**. ONNX is used **exclusively for PII detection**, never for routing or drafting. If the ONNX engine or pinned model fails to load, cloud dispatch is blocked (fail-closed).
@@ -231,56 +231,42 @@ sequenceDiagram
     participant Lawyer as Attorney UI (Composer & Stream)
     participant AgentLoop as LegalAgentLoop
     participant Router as LocalPrivacyModelRouter (Always-On)
-    participant OnnxEngine as Embedded ONNX Runtime (onnxruntime-node)
+    participant OnnxEngine as Embedded ONNX PII Engine (onnxruntime-node CPU)
     participant Vault as Local Encrypted Pseudonym Vault (SQLite)
-    participant DebugLogger as RoutingDebugLogger (JSONL & SQLite)
-    participant Frontier as Target Model Tier (Local, Fast-Economy, or Frontier)
+    participant DebugLogger as RoutingDebugLogger (SQLite + Sanitized JSONL)
+    participant Frontier as Target Model Tier (Fast-Economy or Frontier)
 
     Lawyer->>AgentLoop: Submits Prompt + Matter Discovery Excerpts
     AgentLoop->>Router: 1. Evaluate Turn (Always-On Default Routing & Scrubbing)
-    Router->>OnnxEngine: 2. Run Contextual NER Model (legal-ner-scrubber.onnx)
+    Router->>OnnxEngine: 2. Run Pinned PII Model (bert-small-pii-detection-ONNX INT8)
     Router->>Vault: 3. Register Reversible Pseudonyms (Marcus Thorne -> [CLIENT_DEFENDANT_1], 26-CR-04118 -> [DOCKET_ID_1])
-    Router->>OnnxEngine: 4. Run Complexity Classifier (legal-complexity-router.onnx)
-    OnnxEngine-->>Router: 5. Return Intent, Complexity Logits & Recommended Route Tier
-    Router->>DebugLogger: 6. Record Structured Decision Telemetry (Inputs, Logits, Scrubbed PII Count, Cost Delta)
+    Router->>Router: 4. Run Deterministic Complexity Rules (FAST_ECONOMY vs FRONTIER_REASONING)
+    Router->>DebugLogger: 5. Record Decision Audit (local SQLite + sanitized JSONL with localValue stripped)
     DebugLogger-->>Lawyer: Stream Real-Time Debug Event to UI Inspector
-    alt Route Tier is LOCAL_PRIVATE (Simple Task or Air-Gapped Matter)
-        Router->>Frontier: 7a. Execute Turn via Embedded Engine or Local Ollama
-        Frontier-->>Router: Local Draft Response
-    else Route Tier is FAST_ECONOMY or FRONTIER_REASONING
-        Router->>Frontier: 7b. Send ONLY Scrubbed Prompt & Evidence ([CLIENT_DEFENDANT_1])
-        Frontier-->>Router: Scrubbed Draft and Critic Verdict Referencing Pseudonyms
-        Router->>Vault: 8. Re-Hydrate Pseudonyms Locally ([CLIENT_DEFENDANT_1] -> Marcus Thorne)
-        Vault-->>Router: Fully Restored Attorney-Facing Legal Work Product
-    end
-    Router-->>AgentLoop: Restored Work Product + Route Decision + Telemetry Record
+    Router->>Frontier: 6. Send ONLY Scrubbed Prompt, System Prompts & Evidence ([CLIENT_DEFENDANT_1])
+    Frontier-->>Router: Scrubbed Draft and Critic Verdict Referencing Pseudonyms
+    Router->>Vault: 7. Re-Hydrate Pseudonyms Locally ([CLIENT_DEFENDANT_1] -> Marcus Thorne)
+    Vault-->>Router: Fully Restored Attorney-Facing Legal Work Product
+    Router-->>AgentLoop: Restored Work Product + Route Decision + Audit Record
     AgentLoop-->>Lawyer: Present Restored Work Product + PII Shield Badge + Routing Scorecard
 ```
 
-### 7.2 Embedded In-Process ONNX Runtime (`OnnxRouterEngine` & `OnnxPiiClassifier`)
+### 7.2 Built-In ONNX PII Engine & Deterministic Routing (`OnnxPiiClassifier` & `OnnxRouterEngine`)
 
-To guarantee zero setup friction for attorneys, predictable sub-50ms latency, and absolute local privacy without requiring users to download gigabytes of GGUF weights or manage external daemons:
+To guarantee zero setup friction for attorneys and strict fail-closed local privacy without requiring users to install external daemons:
 
-- **Embedded ONNX Runtime (`onnxruntime-node`)**:
-  - Executes directly inside the Electron Main Process via native C++ bindings with **zero external Python or runtime dependencies**.
-  - Leverages platform-native hardware acceleration:
-    - **macOS**: Apple Silicon Neural Engine & GPU via CoreML / Accelerate execution provider.
-    - **Windows**: DirectML / Windows ML execution provider for Intel/AMD/Nvidia GPUs and NPUs, with graceful fallback to multi-threaded CPU.
-- **Dual Quantized INT8 In-Process Models** (bundled in `resources/models/`):
-  1. **`legal-complexity-router.onnx` (~40MB INT8)**:
-     - Multi-task sequence classifier trained on legal intent archetypes and reasoning complexity benchmarks.
-     - Classifies incoming prompt + matter corpus token volume into actionable intent categories (e.g., citation formatting, single-rule lookup, fact-checking, contract clause review, substantive constitutional motion, multi-transcript impeachment).
-     - Outputs normalized routing probabilities and confidence logits across `LOCAL_PRIVATE`, `FAST_ECONOMY`, and `FRONTIER_REASONING`.
-     - **Inference Latency**: ~10–25ms on modern Apple Silicon / x64 CPUs.
-  2. **`legal-ner-scrubber.onnx` (~65MB INT8)**:
-     - Compact token-classification model (quantized GLiNER / DeBERTa legal distillation) tuned for entity extraction across legal discovery documents.
-     - Detects non-cataloged names, unlisted witnesses, confidential informants, medical diagnoses, juvenile records, and private settlement numbers.
-     - **Inference Latency**: ~30–60ms on typical prompt contexts.
-- **No External Daemons (No Ollama / Python / Docker)**:
-  - Complexity routing is handled purely by deterministic legal rules (`OnnxRouterEngine`), routing strictly between `FAST_ECONOMY` and `FRONTIER_REASONING`.
-  - ONNX (`onnxruntime-node` N-API prebuilds, `asarUnpack` + `afterPack` per-platform pruning) is reserved **exclusively** for local PII detection using the pinned `bert-small-pii-detection-ONNX` INT8 model (~27.4 MB, Apache-2.0, SHA-256 verified, bundled in `extraResources`).
+- **Embedded ONNX Runtime (`onnxruntime-node`, CPU execution provider)**:
+  - Runs directly inside the Electron Main Process using prebuilt N-API bindings (`darwin/arm64`, `win32/x64`, `win32/arm64`) with `asarUnpack` and `afterPack` pruning of non-target OS/arch binaries and unused Windows GPU DLLs (`DirectML.dll`, `dxcompiler.dll`).
+  - Executes inference strictly on CPU (`executionProviders: ['cpu']`) for predictable, cross-platform behavior with zero external Python, Ollama, or Docker installs.
+- **Single Pinned INT8 PII Model** (fetched at build/install time into `resources/models/bert-small-pii-detection-int8/`, verified by SHA-256 checksum, bundled via `extraResources`):
+  - **`onnx-community/bert-small-pii-detection-ONNX` (`model_int8.onnx`, ~27.4 MB, Apache-2.0)**:
+    - BERT token-classification model with a pure-TS `WordPieceTokenizer` (lowercase + accent stripping with exact character offsets across overlapping 512-token chunks).
+    - Detects unlisted people, private organizations, identifying locations/addresses, dates, financial values, and structured identifiers while shielding multi-jurisdiction legal citations, precedent names, generic Bates stamps, and `H:M:S` timestamps.
+    - **Fail-Closed**: Missing files, checksum mismatches, or runtime load/inference failures throw and block cloud dispatch immediately.
+- **Deterministic Complexity Routing (`OnnxRouterEngine`)**:
+  - Complexity routing is handled purely by deterministic legal rules (`OnnxRouterEngine`), routing strictly between `FAST_ECONOMY` and `FRONTIER_REASONING` (`LOCAL_PRIVATE` is never selected).
 
-### 7.3 Always-On Default Routing Policy & Three-Tier Cost Control
+### 7.3 Always-On Default Routing Policy & Two-Tier Cost Control
 
 Routing is **enabled by default on every turn**, protecting attorney privilege and optimizing API costs without requiring explicit configuration:
 
@@ -306,7 +292,7 @@ Before any payload is dispatched to Tier 1 or Tier 2 cloud endpoints, the local 
      - **Dates of Birth (DOB) & Driver's License Numbers** -> `[DOB_REDACTED_#]`, `[DL_NUMBER_#]`
      - **Home Addresses, Personal Phones & Private Emails** -> `[ADDRESS_REDACTED_#]`, `[PHONE_REDACTED_#]`, `[EMAIL_REDACTED_#]`
      - **Financial Accounts & Credit Card / Wire Numbers** -> `[ACCOUNT_REDACTED_#]`
-2. **Stage B — Embedded ONNX Contextual Legal NER Scrubber (`legal-ner-scrubber.onnx`)**:
+2. **Stage B — Built-In On-Device ONNX PII Token Classifier (`bert-small-pii-detection-ONNX` INT8)**:
    - Identifies non-cataloged names, incidental family members, unlisted law enforcement officers, confidential informants, and proprietary commercial terms.
    - Assigns **semantically typed, consistent pseudonym tokens** (e.g., `Marcus Thorne` -> `[CLIENT_DEFENDANT_1]`, `Officer David Chen` -> `[LAW_ENFORCEMENT_WITNESS_1]`, `25-CR-00123` -> `[DOCKET_ID_1]`).
    - **Legal Citation & Evidentiary Allowlist**: Guarantees that legal authority (`13 V.S.A. § 7554`, `2007 VT 16`, `Vt. Const. ch. I, art. 11`), record Bates stamps (`[STATE-BWC-0014]`), timestamps (`02:14:22`), and statutory elements are never scrubbed.
@@ -338,9 +324,9 @@ To enable attorneys, IT compliance officers, and developers to audit, verify, an
        "inferredIntent": "vt_suppression_art11",
        "onnxComplexityScore": 0.884,
        "onnxLogits": {
-         "LOCAL_PRIVATE": 0.042,
-         "FAST_ECONOMY": 0.118,
-         "FRONTIER_REASONING": 0.840
+         "LOCAL_PRIVATE": 0,
+         "FAST_ECONOMY": 0.12,
+         "FRONTIER_REASONING": 0.88
        },
        "decisionReason": "High substantive constitutional complexity (Vt. Const. art. 11 exit order) with multi-transcript factual contradictions"
      },
@@ -360,9 +346,9 @@ To enable attorneys, IT compliance officers, and developers to audit, verify, an
    }
    ```
 3. **Dual Persistence & Export**:
-   - **Local Append-Only JSON Lines Log**: Streamed to `<userData>/lexharness-data/logs/routing-decisions.jsonl` for offline analysis, benchmark evaluation, and compliance auditing.
-   - **SQLite Audit Table (`routing_debug_logs`)**: Queryable directly via the internal database for quick history inspection.
-   - **One-Click Export**: Attorneys or administrators can export a sanitized diagnostic bundle (`Export Routing Audit Log (JSON)`) directly from Settings to submit bug reports or verify ethics compliance without leaking client data.
+   - **Local Append-Only JSON Lines Log (Sanitized)**: Streamed to `<userData>/lexharness-data/logs/routing-decisions.jsonl` with all `redactedEntries[].localValue` strings replaced by `"[HELD_LOCAL_ONLY]"`, and purged automatically when a matter is deleted or cleared.
+   - **SQLite Audit Table (`routing_debug_logs`)**: Queryable directly inside the local app drawer for attorney inspection.
+   - **One-Click Sanitized Export**: Attorneys or administrators can export a sanitized diagnostic bundle (`Export Routing Audit Log (JSON)`) with zero raw `localValue` PII to submit bug reports or verify ethics compliance.
 
 ---
 
@@ -382,9 +368,8 @@ free-legal-assist/
 ├── index.html                                    # Renderer HTML entry point
 ├── README.md                                     # Launch & test instructions
 ├── resources/
-│   └── models/                                   # [Phase 2] Quantized embedded ONNX models
-│       ├── legal-complexity-router.onnx          # ~40MB INT8 intent & complexity router
-│       └── legal-ner-scrubber.onnx               # ~65MB INT8 contextual legal PII extractor
+│   └── models/                                   # [Phase 2] Gitignored model dir fetched via scripts/fetch-pii-model.mjs
+│       └── bert-small-pii-detection-int8/        # Pinned INT8 PII model (~27.4 MB, SHA-256 verified, bundled in extraResources)
 ├── docs/
 │   └── PLAN.md                                   # Architectural & implementation specification (mirrors this document)
 └── src/
@@ -405,12 +390,13 @@ free-legal-assist/
     │   │   ├── PromptAssembler.ts                # 4-layer dynamic legal system prompt composer 
     │   │   ├── AdversarialCoordinator.ts         # Parallel Multi-LLM critic evaluation & JSON verdict parser
     │   │   ├── LegalAgentLoop.ts                 # Autonomous grounded tool execution, primary draft, adversarial gate & revision loop
-    │   │   ├── router/                           # [Phase 2] Embedded ONNX Local Model Router, PII Scrubber & Debug Subsystem
-    │   │   │   ├── LocalPrivacyModelRouter.ts    # Main routing orchestrator (always-on default, tier resolution, scrub & dispatch)
-    │   │   │   ├── OnnxRouterEngine.ts           # Embedded onnxruntime-node wrapper for legal-complexity-router.onnx
-    │   │   │   ├── OnnxPiiClassifier.ts          # Embedded onnxruntime-node wrapper for legal-ner-scrubber.onnx
-    │   │   │   ├── PiiScrubberVault.ts           # Deterministic regex + matter roster + pseudonym vault + safeStorage re-hydration
-    │   │   │   └── RoutingDebugLogger.ts         # Structured JSONL & SQLite decision logger with diagnostic stream
+    │   │   ├── router/                           # [Phase 2] Built-in ONNX PII Engine, Deterministic Router & Audit Subsystem
+    │   │   │   ├── LocalPrivacyModelRouter.ts    # Main routing orchestrator (always-on scrubbing across prompt, corpus & all system prompts)
+    │   │   │   ├── OnnxRouterEngine.ts           # Pure deterministic two-tier complexity classifier (FAST_ECONOMY / FRONTIER_REASONING)
+    │   │   │   ├── OnnxPiiClassifier.ts          # Fail-closed onnxruntime-node CPU wrapper for bert-small-pii-detection-ONNX INT8
+    │   │   │   ├── WordPieceTokenizer.ts         # Pure-TS BERT WordPiece tokenizer with accent stripping & exact char offsets
+    │   │   │   ├── PiiScrubberVault.ts           # Anti-mosaic regex + roster + custom Bates vault + safeStorage re-hydration + assertNoLeaks
+    │   │   │   └── RoutingDebugLogger.ts         # SQLite & sanitized JSONL/export decision logger
     │   │   └── providers/
     │   │       ├── CliAgentDriverManager.ts      # T3-style CLI/ACP agent driver for Antigravity, Codex & Claude
     │   │       └── MultiLLMClient.ts             # Dispatches to Connected Agents or Local Legal Engine

@@ -273,7 +273,12 @@ export class LegalAgentLoop {
       scrubbedPrompt: routingResult.scrubbedPrompt,
       scrubbedSystemPrompt:
         routingResult.scrubbedSystemPrompts?.primarySystemPrompt || '',
-      scrubbedCorpusPreview: routingResult.scrubbedCorpus.slice(0, 1200),
+      scrubbedCitationAuditorSystemPrompt:
+        routingResult.scrubbedSystemPrompts?.citationAuditorSystemPrompt || '',
+      scrubbedOpposingCounselSystemPrompt:
+        routingResult.scrubbedSystemPrompts?.opposingCounselSystemPrompt || '',
+      scrubbedCorpusPreview: routingResult.scrubbedCorpus.slice(0, 50000),
+      scrubbedCorpusTotalChars: routingResult.scrubbedCorpus.length,
       selectedTier: routingResult.selectedTier,
       selectedProvider: routingResult.selectedProvider || advConfig.primaryProvider,
       selectedModel: routingResult.selectedModel,
@@ -322,7 +327,7 @@ export class LegalAgentLoop {
     const activeIssue = issueId ? this.db.getIssue(issueId) : null;
     const effectiveIssueId = activeIssue ? activeIssue.id : undefined;
 
-    // 1. Record User Prompt
+    // 1. Prepare User Prompt (persisted only after fail-closed PII scrubbing succeeds)
     const userMessage: LegalMessage = {
       id: `msg-user-${Date.now()}`,
       matterId,
@@ -333,7 +338,6 @@ export class LegalAgentLoop {
       adversarialReviews: [],
       createdAt: new Date().toISOString(),
     };
-    this.db.insertMessage(userMessage);
 
     // 2. Assemble Prompt for Matter & Practice Area
     const promptSettings = this.db.getSystemPromptSettings();
@@ -392,6 +396,9 @@ export class LegalAgentLoop {
       overrideProvider: advConfig.primaryProvider,
       overrideModel: advConfig.primaryModel,
     });
+
+    // Record user prompt only after fail-closed PII engine and leak guard succeed
+    this.db.insertMessage(userMessage);
 
     const { scrubbedPrompt, scrubbedCorpus, vault, decisionLog, selectedTier } = routingResult;
     const scrubbedAssembled = routingResult.scrubbedSystemPrompts
@@ -474,6 +481,14 @@ export class LegalAgentLoop {
                 isRevisionPass: false,
               });
               candidateDraft = completed.draftText;
+              const extraFromCompletion = await this.privacyRouter
+                .getPiiClassifier()
+                .extractContextualEntities(candidateDraft, {
+                  allowlist: vault.getAllowlistSet(),
+                });
+              if (extraFromCompletion.length > 0) {
+                vault.registerMatterRoster(matter, extraFromCompletion);
+              }
             }
           }
         } else {
@@ -529,8 +544,7 @@ export class LegalAgentLoop {
       }
     } else if (
       !process.env.VITEST &&
-      effectivePrimaryProvider !== 'legal-simulator' &&
-      selectedTier !== 'LOCAL_PRIVATE'
+      effectivePrimaryProvider !== 'legal-simulator'
     ) {
       primaryCallFailed = true;
       const missingCredErr = `[${effectivePrimaryProvider.toUpperCase()} Configuration Error (${effectivePrimaryModel})]: No active API key or authenticated agent session found for ${effectivePrimaryProvider}.`;
@@ -655,13 +669,14 @@ export class LegalAgentLoop {
                   `${i + 1}. [${o.category}] (${o.location}): ${o.critique}\n   Required Fix: ${o.requiredFix}`
               )
               .join('\n');
+            const safeObjectionsFormatted = vault.scrub(objectionsFormatted).scrubbedText;
 
             const safeDraftForRevision = vault.scrub(candidateDraft).scrubbedText;
             const revUserPayload = [
               `ORIGINAL ATTORNEY PROMPT:\n${scrubbedPrompt}`,
               `RETRIEVED RECORD:\n${scrubbedCorpus}`,
               `YOUR INITIAL CANDIDATE DRAFT:\n${safeDraftForRevision}`,
-              `MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE:\n${objectionsFormatted}`,
+              `MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE:\n${safeObjectionsFormatted}`,
               `Produce the COMPLETE, final, verified legal work product in full (including caption, all factual allegations with exact Bates pinpoints, all counts/causes of action, and prayer for relief), curing every objection above. Output the entire pleading directly in your response without omitting or truncating any section.`,
             ].join('\n\n');
             vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, revUserPayload]);

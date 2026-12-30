@@ -204,7 +204,7 @@ export function resolveAttorneyRedactedEntries(
 
     // 8. Extract Telephone Numbers
     const phoneRegex =
-      /(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g;
+      /(?<![A-Za-z0-9])(?:\+?1[-.\s])?(?:\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}|\d{3}[-.\s]\d{3}[-.\s]\d{4})(?![A-Za-z0-9])/g;
     let phoneIdx = 1;
     while ((m = phoneRegex.exec(corpus)) !== null) {
       addEntry(

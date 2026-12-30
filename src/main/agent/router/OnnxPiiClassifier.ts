@@ -175,7 +175,7 @@ export function computeShieldedRanges(text: string): Array<[number, number]> {
   pushMatches(GENERAL_CITED_CASE_PATTERN);
 
   // 4. Existing redaction placeholder tokens ([CLIENT_DEFENDANT_1], [DATE_REDACTED_1], etc.)
-  pushMatches(/\[[A-Z0-9_]+(?:-\d+)?\]/g);
+  pushMatches(/\[[A-Z][A-Z0-9_]+_\d+\]/g);
 
   // 5. Generic Bates stamps only (custom party prefixes like [THORNE-0014] are NOT shielded)
   const batesRe = /\[[A-Z0-9_-]+-\d{3,6}\]/g;
@@ -196,8 +196,8 @@ function overlapsAnyRange(start: number, end: number, ranges: Array<[number, num
 function expandToWordBounds(text: string, start: number, end: number): [number, number] {
   let s = Math.max(0, start);
   let e = Math.min(text.length, end);
-  while (s > 0 && /[A-Za-z0-9]/.test(text[s - 1])) s--;
-  while (e < text.length && /[A-Za-z0-9]/.test(text[e])) e++;
+  while (s > 0 && /[\p{L}\p{N}]/u.test(text[s - 1])) s--;
+  while (e < text.length && /[\p{L}\p{N}]/u.test(text[e])) e++;
   // Trim trailing whitespace and punctuation (including sentence-ending periods)
   while (e > s && /[\s,;:'")\]?!.]/.test(text[e - 1])) e--;
   while (s < e && /[\s,;:'"(\[]/.test(text[s])) s++;
@@ -367,7 +367,7 @@ export class OnnxPiiClassifier {
       case 'PERSON':
         if (
           lower.length < 3 ||
-          !/^[A-Z]/.test(trimmed) ||
+          !/^\p{Lu}/u.test(trimmed) ||
           GENERIC_LEGAL_WORD_BLOCKLIST.has(lower) ||
           US_STATES_AND_JURISDICTIONS.has(lower)
         ) {
@@ -551,7 +551,7 @@ export class OnnxPiiClassifier {
     text: string,
     options?: { allowlist?: Set<string> }
   ): Promise<MatterRosterEntity[]> {
-    // Always verify/load ONNX session fail-closed even for empty strings? Wait: only load when scanning text.
+    // Always verify/load ONNX session fail-closed before processing any turn.
     const bundle = await this.ensureLoaded();
     if (!text || text.trim().length === 0) return [];
 
@@ -682,7 +682,7 @@ export class OnnxPiiClassifier {
 
     const relevantDocs = docs.filter((d) => d.category !== 'STATUTE_AUTHORITY');
     for (const doc of relevantDocs) {
-      const sampleText = `${doc.title}\n${doc.summary}\n${doc.content}`.slice(0, 24000);
+      const sampleText = `${doc.title}\n${doc.summary}\n${doc.content}`.slice(0, 120000);
       if (!sampleText.trim()) continue;
       const ents = await this.extractContextualEntities(sampleText, { allowlist });
       for (const ent of ents) {

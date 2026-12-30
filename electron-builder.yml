@@ -20,8 +20,12 @@ mac:
     NSDocumentsFolderUsageDescription: "LexHarness accesses the Documents folder only when you explicitly choose to import case documents."
     NSDesktopFolderUsageDescription: "LexHarness accesses the Desktop folder only when you explicitly choose to import case documents."
   target:
-    - dmg
-    - zip
+    - target: dmg
+      arch:
+        - arm64
+    - target: zip
+      arch:
+        - arm64
 win:
   target:
     - target: nsis

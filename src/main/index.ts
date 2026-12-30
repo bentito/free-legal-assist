@@ -72,6 +72,33 @@ function createSafeStorageEncryptor(): SecretEncryptor {
   };
 }
 
+function attachMatterFolderWatcher(
+  matterId: string,
+  options?: { skipInitialCallback?: boolean }
+): FolderSyncResult {
+  let inInitialSync = true;
+  const syncResult = folderWatcher.watchMatter(matterId, (result) => {
+    if (options?.skipInitialCallback && inInitialSync) {
+      return;
+    }
+    void (async () => {
+      if (result.syncedCount > 0) {
+        try {
+          await agentLoop.scanMatterDocumentsForConfidentialRoster(matterId);
+        } catch (err) {
+          console.error('[ONNX PII] Failed scanning auto-synced matter files:', err);
+        }
+      }
+      mainWindow?.webContents.send('legal:matter-folder-synced', {
+        result,
+        state: buildBootstrapState(),
+      });
+    })();
+  });
+  inInitialSync = false;
+  return syncResult;
+}
+
 function buildBootstrapState(): AppBootstrapState {
   const matters = db.listMatters();
   const savedActiveId = db.getLastActiveMatterId();
@@ -86,12 +113,7 @@ function buildBootstrapState(): AppBootstrapState {
   }
 
   if (folderWatcher && activeMatterId && folderWatcher.getWatchedMatterId() !== activeMatterId) {
-    folderWatcher.watchMatter(activeMatterId, (result) => {
-      mainWindow?.webContents.send('legal:matter-folder-synced', {
-        result,
-        state: buildBootstrapState(),
-      });
-    });
+    attachMatterFolderWatcher(activeMatterId);
   }
 
   const issues = activeMatterId ? db.listIssues(activeMatterId) : [];
@@ -249,12 +271,7 @@ function registerIpcHandlers(): void {
     async (_event, payload: UpdateMatterPayload) => {
       db.updateMatter(payload);
       if (folderWatcher && payload.matterId === activeMatterId) {
-        folderWatcher.watchMatter(payload.matterId, (result) => {
-          mainWindow?.webContents.send('legal:matter-folder-synced', {
-            result,
-            state: buildBootstrapState(),
-          });
-        });
+        attachMatterFolderWatcher(payload.matterId);
       }
       return buildBootstrapState();
     }
@@ -325,11 +342,8 @@ function registerIpcHandlers(): void {
         });
       }
 
-      const syncResult = folderWatcher.watchMatter(payload.matterId, (res) => {
-        mainWindow?.webContents.send('legal:matter-folder-synced', {
-          result: res,
-          state: buildBootstrapState(),
-        });
+      const syncResult = attachMatterFolderWatcher(payload.matterId, {
+        skipInitialCallback: true,
       });
 
       if (syncResult.syncedCount > 0) {
@@ -837,7 +851,14 @@ function registerIpcHandlers(): void {
         summary?: string;
       }
     ) => {
-      db.updateDocument(payload.docId, payload);
+      const updatedDoc = db.updateDocument(payload.docId, payload);
+      if (updatedDoc && updatedDoc.category !== 'STATUTE_AUTHORITY') {
+        try {
+          await agentLoop.scanMatterDocumentsForConfidentialRoster(updatedDoc.matterId);
+        } catch (err) {
+          console.error('[ONNX PII] Failed scanning updated document:', err);
+        }
+      }
       return buildBootstrapState();
     }
   );

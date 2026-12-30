@@ -141,6 +141,59 @@ export class PiiScrubberVault {
     return this.allowlistedValues.has(normalized);
   }
 
+  private purgeAllowlistedFromVault(normalized: string): void {
+    const tokensToPurge = new Set<string>();
+    for (const [orig, tok] of this.originalToPseudonym.entries()) {
+      const origNorm = orig.trim().replace(/\.+$/, '').toLowerCase();
+      if (origNorm === normalized) {
+        tokensToPurge.add(tok);
+      }
+    }
+
+    if (tokensToPurge.size > 0) {
+      for (const [orig, tok] of Array.from(this.originalToPseudonym.entries())) {
+        if (tokensToPurge.has(tok)) {
+          this.originalToPseudonym.delete(orig);
+          this.canonicalSensitiveValues.delete(orig);
+          this.caseInsensitiveOriginals.delete(orig);
+        }
+      }
+      for (const tok of tokensToPurge) {
+        this.pseudonymToOriginal.delete(tok);
+        this.pseudonymToCategory.delete(tok);
+      }
+    }
+
+    for (const [prefix, alias] of Array.from(this.batesPrefixToAlias.entries())) {
+      const pLower = prefix.toLowerCase();
+      if (
+        pLower === normalized ||
+        `[${pLower}-` === normalized ||
+        `[${pLower}-####]` === normalized
+      ) {
+        this.batesPrefixToAlias.delete(prefix);
+        this.aliasToBatesPrefix.delete(alias);
+        this.pseudonymToOriginal.delete(`[${alias}-`);
+        this.pseudonymToCategory.delete(`[${alias}-`);
+        for (const sensitive of Array.from(this.canonicalSensitiveValues)) {
+          const sLower = sensitive.toLowerCase();
+          if (sLower.startsWith(`${pLower}-`) || sLower.startsWith(`[${pLower}-`)) {
+            this.canonicalSensitiveValues.delete(sensitive);
+          }
+        }
+      }
+    }
+  }
+
+  public registerAllowlist(values: string[]): void {
+    for (const value of values) {
+      const normalized = (value || '').trim().replace(/\.+$/, '').toLowerCase();
+      if (!normalized) continue;
+      this.allowlistedValues.add(normalized);
+      this.purgeAllowlistedFromVault(normalized);
+    }
+  }
+
   private isGenericBatesPrefix(prefix: string): boolean {
     if (/^BATES_\d+$/.test(prefix)) return true;
     const parts = prefix.split(/[_-]+/).filter(Boolean);
@@ -185,14 +238,15 @@ export class PiiScrubberVault {
         this.pseudonymToOriginal.set(`[${alias}-`, `[${prefix}-`);
         this.pseudonymToCategory.set(`[${alias}-`, 'BATES_PREFIX');
         this.categoryCounts['BATES_PREFIX'] = (this.categoryCounts['BATES_PREFIX'] || 0) + 1;
-        this.canonicalSensitiveValues.add(full);
-        this.canonicalSensitiveValues.add(`${prefix}-${num}`);
       }
+      this.canonicalSensitiveValues.add(full);
+      this.canonicalSensitiveValues.add(`${prefix}-${num}`);
       return replaceWithShield(`[${alias}-${num}]`);
     });
 
     // 1b. Also alias any unbracketed occurrences of already-known custom Bates prefixes (e.g. "Bates Range: VANCE-0014")
     for (const [prefix, alias] of this.batesPrefixToAlias.entries()) {
+      if (this.isAllowlisted(prefix)) continue;
       const bareBatesRe = new RegExp(`(?<![A-Za-z0-9_\\[])${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(\\d{3,6})(?![A-Za-z0-9])`, 'g');
       processed = processed.replace(bareBatesRe, (_m, num: string) =>
         replaceWithShield(`${alias}-${num}`)
@@ -271,11 +325,12 @@ export class PiiScrubberVault {
    * caption opposing parties, custom always-redact terms, allowlisted terms, and extra entities).
    */
   public registerMatterRoster(matter: Matter, extraRoster: MatterRosterEntity[] = []): void {
-    // 0. Register explicit allowlist entries FIRST so they are never masked
-    for (const entry of matter.confidentialEntities || []) {
-      if (entry.mode === 'allow' && entry.name?.trim()) {
-        this.allowlistedValues.add(entry.name.trim().replace(/\.+$/, '').toLowerCase());
-      }
+    // 0. Register explicit allowlist entries FIRST so they are never masked (and purge any persisted mappings)
+    const allowNames = (matter.confidentialEntities || [])
+      .filter((entry) => entry.mode === 'allow' && entry.name?.trim())
+      .map((entry) => entry.name);
+    if (allowNames.length > 0) {
+      this.registerAllowlist(allowNames);
     }
 
     // 1. Client name
@@ -307,6 +362,10 @@ export class PiiScrubberVault {
             !this.isAllowlisted(part)
           ) {
             this.originalToPseudonym.set(part, clientTok);
+            if (part.length >= 4) {
+              this.caseInsensitiveOriginals.add(part);
+            }
+            this.canonicalSensitiveValues.add(part);
           }
         }
       }
@@ -404,6 +463,12 @@ export class PiiScrubberVault {
     const { shieldedText, restore } = this.shieldProtectedEntities(text);
     let working = shieldedText;
 
+    // 1b. Redact email addresses BEFORE roster word replacement so client names inside emails
+    // (e.g. `marcus.thorne@example.com`) become `[EMAIL_REDACTED_#]` instead of partial tokens.
+    working = working.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, (match) =>
+      this.registerMapping(match, 'EMAIL', 'EMAIL_REDACTED')
+    );
+
     // 2. Stage A1: Replace registered matter roster & ONNX-discovered entities (longest first)
     const sortedRoster = Array.from(this.originalToPseudonym.entries()).sort(
       (a, b) => b[0].length - a[0].length
@@ -412,8 +477,8 @@ export class PiiScrubberVault {
     for (const [orig, token] of sortedRoster) {
       if (this.isAllowlisted(orig)) continue;
       const escaped = orig.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const flags = this.caseInsensitiveOriginals.has(orig) ? 'gi' : 'g';
-      const wordBoundaryRegex = new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`, flags);
+      const flags = this.caseInsensitiveOriginals.has(orig) ? 'giu' : 'gu';
+      const wordBoundaryRegex = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, flags);
       working = working.replace(wordBoundaryRegex, token);
     }
 
@@ -444,6 +509,7 @@ export class PiiScrubberVault {
 
     // Also replace any remaining unbracketed occurrence of an aliased custom Bates prefix
     for (const [prefix, alias] of this.batesPrefixToAlias.entries()) {
+      if (this.isAllowlisted(prefix)) continue;
       const bareBatesRe = new RegExp(
         `(?<![A-Za-z0-9_\\[])${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(\\d{3,6})(?![A-Za-z0-9])`,
         'g'
@@ -457,13 +523,8 @@ export class PiiScrubberVault {
     );
 
     // Phone Numbers
-    working = working.replace(/(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g, (match) =>
+    working = working.replace(/(?<![A-Za-z0-9])(?:\+?1[-.\s])?(?:\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}|\d{3}[-.\s]\d{3}[-.\s]\d{4})(?![A-Za-z0-9])/g, (match) =>
       this.registerMapping(match, 'PHONE', 'PHONE_REDACTED')
-    );
-
-    // Email Addresses
-    working = working.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, (match) =>
-      this.registerMapping(match, 'EMAIL', 'EMAIL_REDACTED')
     );
 
     // Explicit Dates of Birth
@@ -523,15 +584,15 @@ export class PiiScrubberVault {
       }
     );
 
-    // Exact non-statutory dollar amounts (e.g. $418,732.19, $12,500, $95.00)
-    working = working.replace(/\$\d{1,3}(?:,\d{3})+(?:\.\d{2})?|\$\d+\.\d{2}\b/g, (match) => {
+    // Exact non-statutory dollar amounts (e.g. $418,732.19, $12,500, $7500, $95.00)
+    working = working.replace(/\$\d{1,3}(?:,\d{3})+(?:\.\d{2})?|\$\d{4,}(?:\.\d{2})?\b|\$\d+\.\d{2}\b/g, (match) => {
       if (this.isAllowlisted(match)) return match;
       return this.registerMapping(match, 'FINANCIAL', 'AMOUNT_REDACTED');
     });
 
     // Specific identifying calendar dates (outside shielded citations; NEVER touches H:M:S timestamps)
     working = working.replace(
-      /\b(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan\.|Feb\.|Mar\.|Apr\.|Aug\.|Sept\.|Sep\.|Oct\.|Nov\.|Dec\.)\s+\d{1,2},\s+\d{4}\b|\b\d{4}-\d{2}-\d{2}\b/g,
+      /\b(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan\.|Feb\.|Mar\.|Apr\.|Aug\.|Sept\.|Sep\.|Oct\.|Nov\.|Dec\.)\s+\d{1,2},?\s+\d{4}\b|\b\d{4}-\d{2}-\d{2}\b|\b(?:0?[1-9]|1[0-2])\/(?:0?[1-9]|[12]\d|3[01])\/(?:19|20)\d{2}\b/g,
       (match) => {
         if (this.isAllowlisted(match)) return match;
         return this.registerMapping(match, 'DATE', 'DATE_REDACTED');
@@ -656,8 +717,8 @@ export class PiiScrubberVault {
       const trimmed = sensitive.trim();
       if (trimmed.length < 3 || this.isAllowlisted(trimmed)) continue;
       const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const flags = this.caseInsensitiveOriginals.has(trimmed) || trimmed.length >= 4 ? 'i' : '';
-      const regex = new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`, flags);
+      const flags = this.caseInsensitiveOriginals.has(trimmed) || trimmed.length >= 4 ? 'iu' : 'u';
+      const regex = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, flags);
       if (regex.test(combined)) {
         const token = this.originalToPseudonym.get(trimmed);
         const category = token
@@ -667,6 +728,17 @@ export class PiiScrubberVault {
             : 'SENSITIVE';
         throw new Error(
           `Outbound confidentiality guard blocked cloud dispatch: unredacted ${PiiScrubberVault.formatCategoryLabel(category)} detected in outbound payload.`
+        );
+      }
+    }
+
+    for (const prefix of this.batesPrefixToAlias.keys()) {
+      if (this.isAllowlisted(prefix)) continue;
+      const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`(?<![A-Za-z0-9])${escapedPrefix}-\\d{3,6}(?![A-Za-z0-9])`, 'i');
+      if (regex.test(combined)) {
+        throw new Error(
+          `Outbound confidentiality guard blocked cloud dispatch: unredacted Custom Bates Prefix detected in outbound payload.`
         );
       }
     }

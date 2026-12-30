@@ -48,6 +48,16 @@ function pruneOnnxRuntimeBinaries(context) {
             recursive: true,
             force: true,
           });
+          continue;
+        }
+        // CPU-only inference is hardcoded; drop unused delay-loaded GPU DLLs on Windows
+        if (targetPlatform === 'win32') {
+          for (const unusedDll of ['DirectML.dll', 'dxcompiler.dll']) {
+            const dllPath = path.join(osPath, archEntry.name, unusedDll);
+            if (fs.existsSync(dllPath)) {
+              fs.rmSync(dllPath, { force: true });
+            }
+          }
         }
       }
     }

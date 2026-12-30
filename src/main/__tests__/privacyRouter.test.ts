@@ -6,7 +6,8 @@ import { LegalDatabase } from '../db/database';
 import { LegalAgentLoop } from '../agent/LegalAgentLoop';
 import { PiiScrubberVault } from '../agent/router/PiiScrubberVault';
 import { OnnxRouterEngine } from '../agent/router/OnnxRouterEngine';
-import { OnnxPiiClassifier } from '../agent/router/OnnxPiiClassifier';
+import { OnnxPiiClassifier, computeShieldedRanges } from '../agent/router/OnnxPiiClassifier';
+import { WordPieceTokenizer } from '../agent/router/WordPieceTokenizer';
 import { RoutingDebugLogger } from '../agent/router/RoutingDebugLogger';
 import { LocalPrivacyModelRouter } from '../agent/router/LocalPrivacyModelRouter';
 import { Matter, RoutingDecisionLog } from '../../shared/types';
@@ -799,6 +800,359 @@ describe('Phase 2 Item 7: LocalPrivacyModelRouter, PiiScrubberVault & RoutingDeb
 
       db.deleteMatter(matter.id);
       expect(db.getMatterPiiVaultCipher(matter.id)).toBeNull();
+    }, 30000);
+
+    it('sanitizes localValue PII in JSONL and exportLogs, and purges deleted matter entries from JSONL', async () => {
+      const logger = new RoutingDebugLogger(db);
+      const otherMatterId = 'matter-keep-me';
+      const baseDecision = (id: string, matterId: string, localName: string, ssn: string): RoutingDecisionLog => ({
+        id,
+        timestamp: new Date().toISOString(),
+        matterId,
+        turnNumber: 1,
+        metrics: { rawPromptLength: 80, corpusExcerptTokens: 20, totalInputTokens: 100 },
+        classification: {
+          inferredIntent: 'general_litigation_analysis',
+          onnxComplexityScore: 0.54,
+          onnxLogits: { LOCAL_PRIVATE: 0, FAST_ECONOMY: 0.38, FRONTIER_REASONING: 0.62 },
+          decisionReason: 'Standard legal inquiry',
+        },
+        selectedTier: 'FRONTIER_REASONING',
+        selectedModel: 'claude-sonnet-5-5',
+        costEstimate: { selectedModelCostUSD: 0.0015, frontierBaselineCostUSD: 0.0015, estimatedSavingsUSD: 0 },
+        piiAudit: {
+          entitiesDetectedCount: 2,
+          categories: { CLIENT_NAME: 1, SSN: 1 },
+          tokensMasked: ['[CLIENT_DEFENDANT_1]', '[SSN_REDACTED_1]'],
+          rehydrationSuccessful: true,
+          redactedEntries: [
+            {
+              placeholder: '[CLIENT_DEFENDANT_1]',
+              localValue: localName,
+              category: 'CLIENT_NAME',
+              categoryLabel: 'Client / Party Name',
+              occurrenceCount: 1,
+            },
+            {
+              placeholder: '[SSN_REDACTED_1]',
+              localValue: ssn,
+              category: 'SSN',
+              categoryLabel: 'Social Security / Tax ID',
+              occurrenceCount: 1,
+            },
+          ],
+        },
+      });
+
+      const delMatter = db.insertMatter({
+        id: 'matter-delete-jsonl',
+        name: 'Delete Me v. Acme',
+        clientName: 'Marcus Thorne',
+        matterNumber: '26-CV-00011',
+        practiceArea: 'general_litigation',
+        jurisdiction: 'Vermont Superior Court',
+        citationStyle: 'Bluebook',
+        folderPath: '~/Matters/del',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+
+      await logger.logDecision(baseDecision('evt-del-1', delMatter.id, 'Marcus Thorne', '987-65-4321'));
+      await logger.logDecision(baseDecision('evt-keep-1', otherMatterId, 'Clara Vance', '111-22-3333'));
+
+      // SQLite keeps localValue for in-app drawer display
+      const sqliteLogs = logger.getLogs(delMatter.id);
+      expect(sqliteLogs[0].piiAudit.redactedEntries?.[0].localValue).toBe('Marcus Thorne');
+
+      // JSONL and exported bundle MUST NOT contain raw localValue PII
+      const jsonlRaw = fs.readFileSync(logger.getJsonlPath(), 'utf8');
+      expect(jsonlRaw).not.toContain('Marcus Thorne');
+      expect(jsonlRaw).not.toContain('987-65-4321');
+      expect(jsonlRaw).not.toContain('Clara Vance');
+      expect(jsonlRaw).not.toContain('111-22-3333');
+      expect(jsonlRaw).toContain('[HELD_LOCAL_ONLY]');
+
+      const exported = await logger.exportLogs();
+      expect(exported).not.toContain('Marcus Thorne');
+      expect(exported).not.toContain('987-65-4321');
+      expect(exported).not.toContain('Clara Vance');
+      expect(exported).toContain('[HELD_LOCAL_ONLY]');
+
+      // deleteMatter purges deleted matter lines from JSONL while keeping other matters
+      db.deleteMatter(delMatter.id);
+      const afterDeleteJsonl = fs.readFileSync(logger.getJsonlPath(), 'utf8');
+      expect(afterDeleteJsonl).not.toContain('evt-del-1');
+      expect(afterDeleteJsonl).toContain('evt-keep-1');
+    });
+
+    it('strips accents in WordPieceTokenizer and detects/redacts accented names, private orgs, and locations without shielding custom Bates stamps', async () => {
+      const tokenizerPath = path.join(
+        process.cwd(),
+        'resources',
+        'models',
+        'bert-small-pii-detection-int8',
+        'tokenizer.json'
+      );
+      const tokenizer = new WordPieceTokenizer(tokenizerPath);
+      const chunks = tokenizer.encodeChunks('José García and Renée Müller met Élodie Moreau.');
+      const contentIds = chunks[0].inputIds.slice(1, -1);
+      expect(contentIds).not.toContain(100); // Zero [UNK] tokens
+
+      const sample =
+        'Witnesses José García and Renée Müller met Élodie Moreau from Northstar Logistics LLC in Montpelier regarding [THORNE-0014].';
+      const shielded = computeShieldedRanges(
+        'Ref [CLIENT_DEFENDANT_1], [STATE-BWC-0014], and [THORNE-0014].'
+      );
+      const shieldedTexts = shielded.map(([s, e]) =>
+        'Ref [CLIENT_DEFENDANT_1], [STATE-BWC-0014], and [THORNE-0014].'.slice(s, e)
+      );
+      expect(shieldedTexts).toContain('[CLIENT_DEFENDANT_1]');
+      expect(shieldedTexts).toContain('[STATE-BWC-0014]');
+      expect(shieldedTexts).not.toContain('[THORNE-0014]');
+
+      const classifier = new OnnxPiiClassifier();
+      const entities = await classifier.extractContextualEntities(sample);
+      expect(entities.some((e) => e.name.includes('Northstar Logistics'))).toBe(true);
+      expect(entities.some((e) => e.name.includes('Montpelier'))).toBe(true);
+      expect(entities.some((e) => e.name.toLowerCase().includes('josé') || e.name.toLowerCase().includes('garcía'))).toBe(true);
+      expect(entities.some((e) => e.name.toLowerCase().includes('renée') || e.name.toLowerCase().includes('müller'))).toBe(true);
+
+      const vault = new PiiScrubberVault();
+      vault.registerMatterRoster(sampleMatter, entities);
+      const { scrubbedText } = vault.scrub(sample);
+      expect(scrubbedText).not.toContain('José García');
+      expect(scrubbedText).not.toContain('Renée Müller');
+      expect(scrubbedText).not.toContain('Northstar Logistics LLC');
+      expect(scrubbedText).not.toContain('Montpelier');
+      expect(scrubbedText).not.toContain('THORNE-0014');
+    }, 30000);
+
+    it('hardens Stage A2 regexes, assertNoLeaks (client surname + 2nd custom Bates), persistent vault allowlisting, and extraConfidentialEntities allow overrides', async () => {
+      // 1. Phone regex avoids bare 10+ digit IDs; dollar/date regexes catch $7500 and 10/14/2025 while keeping timestamps & DOB
+      const vRegex = new PiiScrubberVault();
+      const resRegex = vRegex.scrub(
+        'Ref ID 1000000000 and acctnum 123456789012, phone (802) 555-0199 and 802-555-1234, ' +
+          'paid $7500 on 10/14/2025, DOB: 05/14/1986, BWC 23:21:10.'
+      ).scrubbedText;
+      expect(resRegex).toContain('1000000000');
+      expect(resRegex).toContain('123456789012');
+      expect(resRegex).not.toContain('(802) 555-0199');
+      expect(resRegex).not.toContain('802-555-1234');
+      expect(resRegex).not.toContain('$7500');
+      expect(resRegex).not.toContain('10/14/2025');
+      expect(resRegex).toContain('[DOB_REDACTED_1]');
+      expect(resRegex).toContain('23:21:10');
+
+      // 2. assertNoLeaks catches bare client surname and 2nd+ custom Bates stamp
+      const vLeak = new PiiScrubberVault();
+      vLeak.registerMatterRoster(sampleMatter);
+      expect(() => vLeak.assertNoLeaks(['Leaked surname Thorne alone here'])).toThrow(/Outbound confidentiality guard/i);
+
+      const vBates = new PiiScrubberVault();
+      vBates.scrub('See [THORNE-0014] and [THORNE-0015].');
+      expect(() => vBates.assertNoLeaks(['Leaked [THORNE-0015] here'])).toThrow(/Outbound confidentiality guard/i);
+      expect(() => vBates.assertNoLeaks(['Leaked [THORNE-0099] here'])).toThrow(/Outbound confidentiality guard/i);
+
+      // 3. Persistent v2 vault + Keep Visible on client name keeps full name verbatim (no duplicate token), and allowlisted custom Bates stays visible
+      const vPersist = new PiiScrubberVault();
+      vPersist.registerMatterRoster(sampleMatter);
+      vPersist.scrub('Marcus Thorne referenced [THORNE-0014].');
+      const cipher = vPersist.exportVaultEncrypted();
+
+      const matterWithAllow: Matter = {
+        ...sampleMatter,
+        confidentialEntities: [
+          {
+            id: 'allow-client',
+            name: 'Marcus Thorne',
+            category: 'CLIENT_NAME',
+            mode: 'allow',
+            source: 'manual',
+          },
+          {
+            id: 'allow-bates',
+            name: 'THORNE',
+            category: 'CONFIDENTIAL_TERM',
+            mode: 'allow',
+            source: 'manual',
+          },
+        ],
+      };
+      const vReloaded = new PiiScrubberVault();
+      vReloaded.importVaultDecrypted(cipher);
+      vReloaded.registerMatterRoster(matterWithAllow);
+      const reloadedOut = vReloaded.scrub('Marcus Thorne referenced [THORNE-0014] and THORNE-0015.').scrubbedText;
+      expect(reloadedOut).toBe('Marcus Thorne referenced [THORNE-0014] and THORNE-0015.');
+
+      // 4. extraConfidentialEntities with mode: 'allow' is honored by LocalPrivacyModelRouter
+      const routerMatter = db.insertMatter({
+        id: 'matter-extra-allow',
+        name: 'Dana Morales v. Helix Corp',
+        clientName: 'Dana Morales',
+        matterNumber: '26-CV-04444',
+        practiceArea: 'general_litigation',
+        jurisdiction: 'Vermont Superior Court',
+        citationStyle: 'Bluebook',
+        folderPath: '~/Matters/26-CV-04444',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      const router = new LocalPrivacyModelRouter(db);
+      const evalRes = await router.evaluateAndScrub({
+        matter: routerMatter,
+        userPrompt: 'Review claim against Helix Corp.',
+        extraConfidentialEntities: [
+          {
+            id: 'ad-hoc-allow',
+            name: 'Helix Corp',
+            category: 'OPPOSING_PARTY',
+            mode: 'allow',
+            source: 'manual',
+          },
+        ],
+        persistLog: false,
+      });
+      expect(evalRes.scrubbedPrompt).toContain('Helix Corp');
+    }, 30000);
+
+    it('persists deletion of caption opposing party, assigns unique IDs on rename, prevents orphaned user messages on fail-closed error, exposes full Pre-Dispatch previews, and scrubs fallback critic objections', async () => {
+      // 1. Caption opposing party deletion persists & rename produces distinct ID
+      const m = db.insertMatter({
+        id: 'matter-caption-id-test',
+        name: 'Alice Rivera v. Northwind LLC',
+        clientName: 'Alice Rivera',
+        matterNumber: '26-CV-05555',
+        practiceArea: 'general_litigation',
+        jurisdiction: 'Vermont Superior Court',
+        citationStyle: 'Bluebook',
+        folderPath: '~/Matters/26-CV-05555',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      const northwindEntry = m.confidentialEntities?.find((e) => e.name === 'Northwind LLC');
+      expect(northwindEntry).toBeDefined();
+      expect(northwindEntry?.id).not.toBe('caption-opposing-1');
+
+      const afterDelete = db.updateMatter({
+        matterId: m.id,
+        name: m.name,
+        clientName: m.clientName,
+        matterNumber: m.matterNumber,
+        practiceArea: m.practiceArea,
+        jurisdiction: m.jurisdiction,
+        citationStyle: m.citationStyle,
+        folderPath: m.folderPath,
+        confidentialEntities: [],
+      });
+      expect(afterDelete?.confidentialEntities ?? []).toEqual([]);
+
+      const afterRename = db.updateMatter({
+        matterId: m.id,
+        name: 'Alice Rivera v. Harborline Inc',
+        clientName: m.clientName,
+        matterNumber: m.matterNumber,
+        practiceArea: m.practiceArea,
+        jurisdiction: m.jurisdiction,
+        citationStyle: m.citationStyle,
+        folderPath: m.folderPath,
+        confidentialEntities: [northwindEntry!],
+      });
+      const ids = (afterRename?.confidentialEntities || []).map((e) => e.id);
+      expect(ids.length).toBe(2);
+      expect(new Set(ids).size).toBe(2);
+
+      // 2. Fail-closed ONNX error leaves zero orphaned user messages
+      const brokenLoop = new LegalAgentLoop(db);
+      (brokenLoop as unknown as { privacyRouter: LocalPrivacyModelRouter }).privacyRouter =
+        new LocalPrivacyModelRouter(db, new OnnxPiiClassifier('/nonexistent/onnx-dir'));
+      await expect(
+        brokenLoop.runTurn({
+          matterId: m.id,
+          userPrompt: 'Should fail closed before persisting message.',
+        })
+      ).rejects.toThrow(/Local ONNX PII engine unavailable/i);
+      expect(db.listMessages(m.id).length).toBe(0);
+
+      // 3. prepareTurnForDispatch returns >1200 char corpus + both critic system prompts & scans critic prompts
+      db.insertDocument({
+        id: 'doc-long-corpus',
+        matterId: m.id,
+        title: 'Long Discovery Record',
+        fileName: 'long_record.txt',
+        category: 'EXHIBIT',
+        batesRange: 'EX-0100',
+        pageCount: 5,
+        summary: 'Extended record text.',
+        content: `${'A'.repeat(1600)} Witness Tomas Lindqvist appeared late in the transcript.`,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      const promptSettings = db.getSystemPromptSettings();
+      db.saveSystemPromptSettings({
+        criticCitationAuditorPrompt: `${promptSettings.criticCitationAuditorPrompt}\nAudit note mentioning Sofia Navarro.`,
+      });
+      const loop = new LegalAgentLoop(db);
+      const preview = await loop.prepareTurnForDispatch({
+        matterId: m.id,
+        userPrompt: 'Analyze the extended record.',
+      });
+      expect(preview.scrubbedCorpusPreview.length).toBeGreaterThan(1200);
+      expect(preview.scrubbedCorpusTotalChars).toBeGreaterThan(1200);
+      expect(preview.scrubbedCitationAuditorSystemPrompt).toBeDefined();
+      expect(preview.scrubbedCitationAuditorSystemPrompt).not.toContain('Sofia Navarro');
+      expect(preview.scrubbedOpposingCounselSystemPrompt).toBeDefined();
+
+      // 4. Live revision pass scrubs fallback critic objections cleanly (critic returns malformed JSON -> deterministic objection mentions raw matter/client info)
+      db.saveProviderCredential({ providerId: 'claude-cli', apiKey: 'sk-ant-test-rev' });
+      db.saveProviderCredential({ providerId: 'agy-acp', apiKey: 'test-agy-rev' });
+      db.saveProviderCredential({ providerId: 'codex-cli', apiKey: 'sk-openai-test-rev' });
+
+      const capturedRevBodies: string[] = [];
+      let anthropicCalls = 0;
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const bodyStr = String(init?.body || '');
+        if (url.includes('anthropic')) {
+          anthropicCalls++;
+          if (bodyStr.includes('MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE')) {
+            capturedRevBodies.push(bodyStr);
+          }
+          return new Response(
+            JSON.stringify({
+              content: [{ type: 'text', text: 'Draft analysis for [CLIENT_DEFENDANT_1] citing [EX-0100].' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        // Malformed JSON triggers deterministic fallback critic objection referencing raw matter name/title
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'not valid json' }] } }],
+            choices: [{ message: { content: 'not valid json' } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      try {
+        const turn = await loop.runTurn({
+          matterId: m.id,
+          userPrompt: 'Draft memo for Alice Rivera.',
+          overridePrimaryProvider: 'claude-cli',
+          overridePrimaryModel: 'claude-sonnet-5-5',
+          overrideReviewMode: 'multi_llm_default',
+        });
+        // 1 primary draft + 1 opposingCounsel critic (claude-cli default) + 1 revision pass
+        expect(anthropicCalls).toBe(3);
+        expect(capturedRevBodies.length).toBe(1);
+        expect(capturedRevBodies[0]).not.toContain('Alice Rivera');
+        expect(capturedRevBodies[0]).not.toContain('Northwind LLC');
+        expect(capturedRevBodies[0]).not.toContain('Harborline Inc');
+        expect(turn.assistantMessage.content).not.toContain('Revision Pass Failed');
+      } finally {
+        globalThis.fetch = origFetch;
+      }
     }, 30000);
   });
 });

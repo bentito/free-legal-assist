@@ -91,9 +91,15 @@ export class LocalPrivacyModelRouter {
     }
 
     // 1. Pre-register active Matter roster, caption opposing party, workspace path, custom/ad-hoc terms & filenames
+    const extraAllowNames: string[] = [];
     const extraRosterEntries: MatterRosterEntity[] = [];
     for (const entity of extraConfidentialEntities) {
-      if (entity.mode === 'allow') continue;
+      if (entity.mode === 'allow') {
+        if (entity.name?.trim()) {
+          extraAllowNames.push(entity.name);
+        }
+        continue;
+      }
       extraRosterEntries.push({
         name: entity.name,
         category: entity.category,
@@ -101,13 +107,18 @@ export class LocalPrivacyModelRouter {
       });
     }
     vault.registerMatterRoster(matter, extraRosterEntries);
+    if (extraAllowNames.length > 0) {
+      vault.registerAllowlist(extraAllowNames);
+    }
     vault.registerDocumentFilenames(documentFilenames);
 
-    // 2. Fail-closed pinned ONNX PII pass across prompt, corpus, and system prompts
+    // 2. Fail-closed pinned ONNX PII pass across prompt, corpus, and ALL system prompts
     const scanText = [
       userPrompt,
       corpusExcerpts,
       systemPrompts?.primarySystemPrompt || '',
+      systemPrompts?.citationAuditorSystemPrompt || '',
+      systemPrompts?.opposingCounselSystemPrompt || '',
     ].join('\n');
     const allowlist = vault.getAllowlistSet();
     const contextualEntities = await this.piiClassifier.extractContextualEntities(
