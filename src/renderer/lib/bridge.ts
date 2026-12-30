@@ -15,9 +15,11 @@ import {
   ExportDocxPayload,
   FolderSyncResult,
   LLMProviderId,
+  MatterConfidentialEntity,
   ParsedDocxPreview,
   PracticeAreaId,
   PractitionerProfileId,
+  PreDispatchReviewPayload,
   PrivacyRoutingSettings,
   RoutingDecisionLog,
   SystemPromptSettings,
@@ -53,6 +55,16 @@ declare global {
       selectPractitionerProfile(
         profileId: PractitionerProfileId
       ): Promise<AppBootstrapState>;
+      prepareTurn(payload: {
+        matterId: string;
+        issueId?: string;
+        userPrompt: string;
+        overrideReviewMode?: AdversarialReviewMode;
+        overridePracticeAreaId?: PracticeAreaId;
+        overridePrimaryProvider?: LLMProviderId;
+        overridePrimaryModel?: string;
+        extraConfidentialEntities?: MatterConfidentialEntity[];
+      }): Promise<PreDispatchReviewPayload>;
       runTurn(payload: {
         matterId: string;
         issueId?: string;
@@ -61,7 +73,9 @@ declare global {
         overridePracticeAreaId?: PracticeAreaId;
         overridePrimaryProvider?: LLMProviderId;
         overridePrimaryModel?: string;
+        extraConfidentialEntities?: MatterConfidentialEntity[];
       }): Promise<AppBootstrapState>;
+      scanMatterRoster(payload: { matterId: string }): Promise<AppBootstrapState>;
       syncMatterFolder(payload: { matterId: string }): Promise<{
         result: FolderSyncResult;
         state: AppBootstrapState;
@@ -324,6 +338,41 @@ export const ipcBridge = {
     return window.lexharness!.selectPractitionerProfile(profileId);
   },
 
+  async prepareTurn(payload: {
+    matterId: string;
+    issueId?: string;
+    userPrompt: string;
+    overrideReviewMode?: AdversarialReviewMode;
+    overridePracticeAreaId?: PracticeAreaId;
+    overridePrimaryProvider?: LLMProviderId;
+    overridePrimaryModel?: string;
+    extraConfidentialEntities?: MatterConfidentialEntity[];
+  }): Promise<PreDispatchReviewPayload> {
+    if (window.lexharness?.prepareTurn) {
+      return window.lexharness.prepareTurn(payload);
+    }
+    return {
+      matterId: payload.matterId,
+      issueId: payload.issueId,
+      rawUserPrompt: payload.userPrompt,
+      scrubbedPrompt: payload.userPrompt,
+      scrubbedSystemPrompt: '',
+      scrubbedCorpusPreview: '',
+      selectedTier: 'FRONTIER_REASONING',
+      selectedProvider: payload.overridePrimaryProvider || 'agy-acp',
+      selectedModel: payload.overridePrimaryModel || 'gemini-4-argon',
+      requiresApproval: false,
+      piiAudit: {
+        entitiesDetectedCount: 0,
+        categories: {},
+        tokensMasked: [],
+        rehydrationSuccessful: true,
+        redactedEntries: [],
+      },
+      decisionReason: 'Browser preview mode',
+    };
+  },
+
   async runTurn(payload: {
     matterId: string;
     issueId?: string;
@@ -332,8 +381,16 @@ export const ipcBridge = {
     overridePracticeAreaId?: PracticeAreaId;
     overridePrimaryProvider?: LLMProviderId;
     overridePrimaryModel?: string;
+    extraConfidentialEntities?: MatterConfidentialEntity[];
   }): Promise<AppBootstrapState> {
     return window.lexharness!.runTurn(payload);
+  },
+
+  async scanMatterRoster(matterId: string): Promise<AppBootstrapState> {
+    if (window.lexharness?.scanMatterRoster) {
+      return window.lexharness.scanMatterRoster({ matterId });
+    }
+    return this.bootstrap();
   },
 
   async syncMatterFolder(matterId: string): Promise<{

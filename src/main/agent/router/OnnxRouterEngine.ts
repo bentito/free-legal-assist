@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { RouteTier } from '../../../shared/types';
 
 export interface ComplexityClassificationResult {
@@ -10,87 +8,21 @@ export interface ComplexityClassificationResult {
   recommendedTier: RouteTier;
 }
 
+/**
+ * Pure deterministic legal complexity & routing engine.
+ * ONNX is reserved exclusively for local PII detection (`OnnxPiiClassifier`).
+ * Routes substantive drafting/pleadings to `FRONTIER_REASONING` and routine
+ * citation/procedural checks to `FAST_ECONOMY`.
+ */
 export class OnnxRouterEngine {
-  private isModelLoaded = false;
-  private onnxSession: unknown = null;
-
-  constructor(private modelPath?: string) {
-    this.initModel();
-  }
-
-  private initModel(): void {
-    const candidatePaths = [
-      this.modelPath,
-      path.join(process.cwd(), 'resources', 'models', 'legal-complexity-router.onnx'),
-      path.join(__dirname, '../../../../resources', 'models', 'legal-complexity-router.onnx'),
-      path.join(__dirname, '../../../resources', 'models', 'legal-complexity-router.onnx'),
-      process.resourcesPath
-        ? path.join(process.resourcesPath, 'resources', 'models', 'legal-complexity-router.onnx')
-        : undefined,
-      process.resourcesPath
-        ? path.join(process.resourcesPath, 'models', 'legal-complexity-router.onnx')
-        : undefined,
-    ].filter(Boolean) as string[];
-
-    const candidatePath = candidatePaths.find((p) => fs.existsSync(p));
-
-    if (!candidatePath) {
-      this.isModelLoaded = false;
-      return;
-    }
-
-    try {
-      // Dynamic require to prevent hard failure when native prebuilds are not present
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const ort = require('onnxruntime-node');
-      if (ort && ort.InferenceSession) {
-        ort.InferenceSession.create(candidatePath)
-          .then((session: unknown) => {
-            this.onnxSession = session;
-            this.isModelLoaded = true;
-          })
-          .catch(() => {
-            this.isModelLoaded = false;
-          });
-      }
-    } catch {
-      this.isModelLoaded = false;
-    }
-  }
-
-  /**
-   * Classifies legal prompt & evidence token context into complexity logits, intent, and recommended route tier.
-   */
   public async classify(params: {
     userPrompt: string;
     corpusExcerpt?: string;
-    isAirGappedMatter?: boolean;
   }): Promise<ComplexityClassificationResult> {
-    const { userPrompt, corpusExcerpt = '', isAirGappedMatter = false } = params;
-
-    if (isAirGappedMatter) {
-      return {
-        inferredIntent: 'airgapped_local_privileged',
-        onnxComplexityScore: 0.05,
-        onnxLogits: {
-          LOCAL_PRIVATE: 0.95,
-          FAST_ECONOMY: 0.03,
-          FRONTIER_REASONING: 0.02,
-        },
-        decisionReason: 'Air-gapped privileged matter configuration enforces on-device execution',
-        recommendedTier: 'LOCAL_PRIVATE',
-      };
-    }
-
-    // If ONNX model session is ready, we could run tensor inference.
-    // In CI, testing, and zero-weight environments, execute the deterministic legal fallback engine.
+    const { userPrompt, corpusExcerpt = '' } = params;
     return this.deterministicLegalClassifier(userPrompt, corpusExcerpt);
   }
 
-  /**
-   * High-accuracy deterministic legal complexity & intent engine.
-   * Accurately parses legal domain archetypes, statutory pinpoints, and constitutional issues.
-   */
   private deterministicLegalClassifier(
     userPrompt: string,
     corpusExcerpt: string
@@ -128,8 +60,7 @@ export class OnnxRouterEngine {
       const intent = isCitationFormat ? 'format_citation' : 'vt_procedural_lookup';
       const score = isCitationFormat ? 0.18 : 0.32;
       const economyLogit = isCitationFormat ? 0.82 : 0.74;
-      const frontierLogit = isCitationFormat ? 0.08 : 0.18;
-      const localLogit = Number((1 - economyLogit - frontierLogit).toFixed(3));
+      const frontierLogit = Number((1 - economyLogit).toFixed(3));
 
       const reason = isCitationFormat
         ? 'Bluebook and court citation verification rule check'
@@ -139,7 +70,7 @@ export class OnnxRouterEngine {
         inferredIntent: intent,
         onnxComplexityScore: score,
         onnxLogits: {
-          LOCAL_PRIVATE: localLogit,
+          LOCAL_PRIVATE: 0,
           FAST_ECONOMY: economyLogit,
           FRONTIER_REASONING: frontierLogit,
         },
@@ -190,11 +121,9 @@ export class OnnxRouterEngine {
         ? 'vt_discovery_impeachment'
         : 'substantive_constitutional_motion';
 
-      // Higher complexity with larger context / multi-transcript text
       const score = Math.min(0.96, Math.max(0.82, 0.85 + (totalLen > 2000 ? 0.08 : 0.02)));
       const frontierLogit = Number(score.toFixed(3));
-      const economyLogit = Number(((1 - frontierLogit) * 0.75).toFixed(3));
-      const localLogit = Number((1 - frontierLogit - economyLogit).toFixed(3));
+      const economyLogit = Number((1 - frontierLogit).toFixed(3));
 
       const reason = isArt11Suppression
         ? 'High substantive constitutional complexity (Vt. Const. art. 11 exit order) with multi-transcript factual contradictions'
@@ -206,7 +135,7 @@ export class OnnxRouterEngine {
         inferredIntent: intent,
         onnxComplexityScore: score,
         onnxLogits: {
-          LOCAL_PRIVATE: localLogit,
+          LOCAL_PRIVATE: 0,
           FAST_ECONOMY: economyLogit,
           FRONTIER_REASONING: frontierLogit,
         },
@@ -216,21 +145,20 @@ export class OnnxRouterEngine {
     }
 
     // 3. General Legal Analysis (Moderate complexity default)
-    const score = 0.54;
     return {
       inferredIntent: 'general_litigation_analysis',
-      onnxComplexityScore: score,
+      onnxComplexityScore: 0.54,
       onnxLogits: {
-        LOCAL_PRIVATE: 0.12,
+        LOCAL_PRIVATE: 0,
         FAST_ECONOMY: 0.38,
-        FRONTIER_REASONING: 0.50,
+        FRONTIER_REASONING: 0.62,
       },
-      decisionReason: 'Standard legal inquiry evaluated by complexity heuristic',
+      decisionReason: 'Standard legal inquiry evaluated by complexity rules',
       recommendedTier: 'FRONTIER_REASONING',
     };
   }
 
   public isReady(): boolean {
-    return this.isModelLoaded;
+    return true;
   }
 }

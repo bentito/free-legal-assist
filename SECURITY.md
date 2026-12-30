@@ -11,11 +11,13 @@ Our security model is built around **local-first control and transparency**.
 ### 1. Local-First Matter Storage
 - **No Centralized Cloud Database**: LexHarness does not run a hosted multi-tenant backend that stores your clients' data.
 - **Local On-Disk Database**: All case dockets, pleadings, discovery exhibits, deposition transcripts, notes, and work-product drafts remain stored directly on your computer inside a local SQLite database (`<userData>/lexharness-data/lexharness.sqlite`).
-- **Offline / Zero-Cloud Capability**: LexHarness includes a built-in offline test engine, and can connect directly to local models (e.g., Ollama / local endpoints) so you can draft and review without sending any data over the internet.
+- **Offline Sample Mode**: LexHarness includes a built-in offline sample casework simulator so you can evaluate the workflow without connecting an AI account. Live legal drafting and review run through the external AI coding agents you choose to connect (OpenAI Codex, Claude Code, or Antigravity).
 
-### 2. Client Name & PII Scrubbing
-- When you choose to connect an external AI provider (such as Anthropic Claude, OpenAI, or Google Gemini), LexHarness includes a local privacy gateway.
-- Case rosters and confidential client identifiers can be pseudonymized locally before external dispatch, and re-hydrated with your client's real name upon response return.
+### 2. Built-In On-Device PII Redaction & Anti-Mosaic Shield
+- Before any prompt, system instruction, exhibit excerpt, or peer-review call is sent to a connected AI provider, LexHarness runs a **pinned, built-in on-device PII detection model** (`onnx-community/bert-small-pii-detection-ONNX` INT8 via `onnxruntime-node`, SHA-256 verified and bundled inside the installer—no Ollama, Python, or external daemon required) strictly for PII redaction.
+- **Fail-Closed Protection**: If the built-in PII engine or model checksum fails to load, cloud dispatch is blocked rather than silently falling back to regex-only scrubbing.
+- **Anti-Mosaic Tagging & Local Re-Hydration**: Client names, opposing parties, witnesses, officers, private organizations, local folder paths, exhibit filenames, custom Bates prefixes, dockets, identifying calendar dates, street addresses, exact dollar amounts, and structured IDs (SSN, DOB, phone, email, DL, financial/record IDs) are replaced with consistent per-matter encrypted placeholders and restored locally when the draft returns. Multi-jurisdiction legal citations, precedent case names, controlling state/federal level, and `H:M:S` transcript timestamps stay intact.
+- **Per-Matter Roster, Allowlist & Pre-Dispatch Review Gate**: Uploaded and synced case files auto-populate each matter's Confidential Roster with one-click **Always Redact / Keep Visible** controls. Enable **Pre-Dispatch Review Gate** in Settings to inspect the exact redacted prompt and system instructions before anything leaves your computer.
 
 ### 3. Operating System-Encrypted API Keys
 - Any API credentials you choose to provide are encrypted using your computer's native operating system security:
@@ -29,8 +31,8 @@ Our security model is built around **local-first control and transparency**.
 
 | Version | Supported |
 | :--- | :--- |
-| **0.8.x (Latest)** | ✅ Yes |
-| < 0.8.0 | ❌ Upgrade to latest release |
+| **0.9.x (Latest)** | ✅ Yes |
+| < 0.9.0 | ❌ Upgrade to latest release |
 
 ---
 

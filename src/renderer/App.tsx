@@ -3,9 +3,12 @@ import {
   AdversarialReviewMode,
   AgentProgressEvent,
   AppBootstrapState,
+  ConfidentialEntityCategory,
   LLMProviderId,
   Matter,
+  MatterConfidentialEntity,
   PracticeAreaId,
+  PreDispatchReviewPayload,
   ProviderConfig,
   ThreadMessage,
 } from '../shared/types';
@@ -491,6 +494,53 @@ export const App: React.FC = () => {
   const [editPracticeArea, setEditPracticeArea] =
     useState<PracticeAreaId>('vt_suppression_art11');
   const [editFolderPath, setEditFolderPath] = useState('');
+  const [editConfidentialEntities, setEditConfidentialEntities] = useState<
+    MatterConfidentialEntity[]
+  >([]);
+  const [newRosterEntityName, setNewRosterEntityName] = useState('');
+  const [newRosterEntityCategory, setNewRosterEntityCategory] =
+    useState<ConfidentialEntityCategory>('OPPOSING_PARTY');
+  const [newRosterEntityMode, setNewRosterEntityMode] = useState<'redact' | 'allow'>('redact');
+  const [isScanningRoster, setIsScanningRoster] = useState(false);
+  const [rosterScanNotice, setRosterScanNotice] = useState<string | null>(null);
+
+  // Pre-Dispatch Confidentiality Review Gate modal state
+  const [pendingPreDispatch, setPendingPreDispatch] = useState<{
+    payload: PreDispatchReviewPayload;
+    extraEntities: MatterConfidentialEntity[];
+    overridePracticeArea?: PracticeAreaId;
+  } | null>(null);
+  const [isPreparingPreDispatch, setIsPreparingPreDispatch] = useState(false);
+  const [preDispatchNewTerm, setPreDispatchNewTerm] = useState('');
+  const [preDispatchNewCategory, setPreDispatchNewCategory] =
+    useState<ConfidentialEntityCategory>('CONFIDENTIAL_TERM');
+  const [preDispatchSaveToMatter, setPreDispatchSaveToMatter] = useState(true);
+  const [preDispatchShowSystemPrompt, setPreDispatchShowSystemPrompt] = useState(false);
+
+  const toConfidentialEntityCategory = (cat: string): ConfidentialEntityCategory => {
+    switch (cat) {
+      case 'ADDRESS':
+        return 'LOCATION';
+      case 'DOB':
+        return 'DATE';
+      case 'FINANCIAL_ACCOUNT':
+        return 'FINANCIAL';
+      case 'CLIENT_NAME':
+      case 'OPPOSING_PARTY':
+      case 'WITNESS_NAME':
+      case 'OFFICER_NAME':
+      case 'JUDGE_NAME':
+      case 'ORGANIZATION':
+      case 'LOCATION':
+      case 'DATE':
+      case 'FINANCIAL':
+      case 'DOCKET_ID':
+      case 'CONFIDENTIAL_TERM':
+        return cat;
+      default:
+        return 'CONFIDENTIAL_TERM';
+    }
+  };
 
   // Case Issues, Master Brief Synthesis & Folder Auto-Sync state
   const [showNewIssueModal, setShowNewIssueModal] = useState(false);
@@ -518,6 +568,11 @@ export const App: React.FC = () => {
     setEditCitationStyle(matter.citationStyle);
     setEditPracticeArea(matter.practiceArea);
     setEditFolderPath(matter.folderPath);
+    setEditConfidentialEntities(matter.confidentialEntities ?? []);
+    setNewRosterEntityName('');
+    setNewRosterEntityCategory('OPPOSING_PARTY');
+    setNewRosterEntityMode('redact');
+    setRosterScanNotice(null);
     setMatterContextMenu(null);
   };
 
@@ -943,28 +998,34 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSubmitPrompt = async (customPrompt?: string) => {
-    const text = (customPrompt ?? promptInput).trim();
-    if (!text || isRunningTurn || !activeMatter) return;
-
-    setPromptInput('');
-    setShowSamplePromptsMenu(false);
+  const executePromptTurn = async (
+    text: string,
+    options?: {
+      matterId?: string;
+      issueId?: string;
+      overridePracticeAreaId?: PracticeAreaId;
+      extraConfidentialEntities?: MatterConfidentialEntity[];
+    }
+  ) => {
+    const targetMatterId = options?.matterId || activeMatter?.id;
+    if (!targetMatterId) return;
     setIsRunningTurn(true);
     setLiveProgress({
-      matterId: activeMatter.id,
+      matterId: targetMatterId,
       phase: 'assembling_prompt',
       statusText: `Working with ${formatAgentLabel(currentProviderConfig)} (${turnModel})...`,
     });
 
     try {
       const updated = await ipcBridge.runTurn({
-        matterId: activeMatter.id,
-        issueId: state.activeIssueId || undefined,
+        matterId: targetMatterId,
+        issueId: options?.issueId !== undefined ? options.issueId : state.activeIssueId || undefined,
         userPrompt: text,
         overrideReviewMode: turnReviewMode,
-        overridePracticeAreaId: turnPracticeArea,
+        overridePracticeAreaId: options?.overridePracticeAreaId || turnPracticeArea,
         overridePrimaryProvider: turnProvider,
         overridePrimaryModel: turnModel,
+        extraConfidentialEntities: options?.extraConfidentialEntities,
       });
       setState(updated);
     } catch (err) {
@@ -973,6 +1034,45 @@ export const App: React.FC = () => {
       setIsRunningTurn(false);
       setLiveProgress(null);
     }
+  };
+
+  const handleSubmitPrompt = async (customPrompt?: string) => {
+    const text = (customPrompt ?? promptInput).trim();
+    if (!text || isRunningTurn || isPreparingPreDispatch || !activeMatter) return;
+
+    setShowSamplePromptsMenu(false);
+
+    if (state.privacyRoutingSettings?.preDispatchReviewEnabled) {
+      setIsPreparingPreDispatch(true);
+      try {
+        const preview = await ipcBridge.prepareTurn({
+          matterId: activeMatter.id,
+          issueId: state.activeIssueId || undefined,
+          userPrompt: text,
+          overrideReviewMode: turnReviewMode,
+          overridePracticeAreaId: turnPracticeArea,
+          overridePrimaryProvider: turnProvider,
+          overridePrimaryModel: turnModel,
+        });
+        if (preview.requiresApproval) {
+          setPreDispatchNewTerm('');
+          setPreDispatchShowSystemPrompt(false);
+          setPendingPreDispatch({
+            payload: preview,
+            extraEntities: [],
+          });
+          return;
+        }
+      } catch (err) {
+        alert(`Confidentiality Review Error: ${(err as Error).message}`);
+        return;
+      } finally {
+        setIsPreparingPreDispatch(false);
+      }
+    }
+
+    setPromptInput('');
+    await executePromptTurn(text);
   };
 
   const handleSyncMatterFolder = async () => {
@@ -2297,7 +2397,7 @@ export const App: React.FC = () => {
                                   ? 'Frontier Reasoning'
                                   : msg.routeTier === 'FAST_ECONOMY'
                                     ? 'Fast Economy'
-                                    : 'Local Air-Gapped'}
+                                    : 'Standard Routing'}
                               </span>
                             )}
                           </div>
@@ -2917,7 +3017,7 @@ export const App: React.FC = () => {
       {/* Edit Matter Settings Dialog */}
       {editingMatter && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-          <div className="w-full max-w-lg rounded-2xl bg-[#121216] border border-white/[0.1] p-6 space-y-4 shadow-2xl">
+          <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl bg-[#121216] border border-white/[0.1] p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/[0.07] pb-3">
               <div className="flex items-center gap-2">
                 <Settings className="w-4 h-4 text-zinc-400" />
@@ -3040,6 +3140,190 @@ export const App: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {/* Per-Matter Confidential Redaction Roster & Allowlist */}
+              <div className="pt-3 border-t border-white/[0.07] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <label className="block text-zinc-200 font-medium">
+                      Confidential Redaction Roster & Allowlist
+                    </label>
+                    <p className="text-[10.5px] text-zinc-400">
+                      Auto-populated from case captions and uploaded exhibits. Toggle any item between <span className="text-emerald-300">Always Redact</span> and <span className="text-amber-300">Keep Visible</span>.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isScanningRoster}
+                    onClick={async () => {
+                      setIsScanningRoster(true);
+                      setRosterScanNotice(null);
+                      try {
+                        const refreshed = await ipcBridge.scanMatterRoster(editingMatter.id);
+                        setState(refreshed);
+                        const latestMatter = refreshed.matters.find((m) => m.id === editingMatter.id);
+                        if (latestMatter) {
+                          const nextList = latestMatter.confidentialEntities ?? [];
+                          setEditConfidentialEntities(nextList);
+                          setRosterScanNotice(`Scanned case files — ${nextList.length} roster item(s).`);
+                        }
+                      } catch (err) {
+                        setRosterScanNotice(`Scan failed: ${(err as Error).message}`);
+                      } finally {
+                        setIsScanningRoster(false);
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-medium text-emerald-300 flex items-center gap-1.5 transition shrink-0"
+                  >
+                    {isScanningRoster ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="w-3 h-3" />
+                    )}
+                    <span>Scan Case Files</span>
+                  </button>
+                </div>
+
+                {rosterScanNotice && (
+                  <div className="text-[10.5px] text-zinc-300 bg-white/[0.04] border border-white/[0.08] rounded-md px-2.5 py-1.5">
+                    {rosterScanNotice}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={newRosterEntityName}
+                    onChange={(e) => setNewRosterEntityName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && newRosterEntityName.trim()) {
+                        e.preventDefault();
+                        setEditConfidentialEntities((prev) => [
+                          ...prev,
+                          {
+                            id: `roster-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                            name: newRosterEntityName.trim(),
+                            category: newRosterEntityCategory,
+                            mode: newRosterEntityMode,
+                            source: 'manual',
+                          },
+                        ]);
+                        setNewRosterEntityName('');
+                      }
+                    }}
+                    placeholder="e.g., Cumberland Contractors LLC, Project Helios"
+                    className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg bg-[#09090b] border border-white/[0.1] text-zinc-100 text-[11px] focus:outline-none focus:border-white/[0.25]"
+                  />
+                  <select
+                    value={newRosterEntityCategory}
+                    onChange={(e) =>
+                      setNewRosterEntityCategory(e.target.value as ConfidentialEntityCategory)
+                    }
+                    className="px-2 py-1.5 rounded-lg bg-[#09090b] border border-white/[0.1] text-zinc-200 text-[11px] focus:outline-none"
+                  >
+                    <option value="OPPOSING_PARTY">Opposing Party</option>
+                    <option value="WITNESS_NAME">Witness / Person</option>
+                    <option value="ORGANIZATION">Organization</option>
+                    <option value="LOCATION">Location</option>
+                    <option value="DATE">Calendar Date</option>
+                    <option value="FINANCIAL">Dollar / Account</option>
+                    <option value="OFFICER_NAME">Officer</option>
+                    <option value="JUDGE_NAME">Judge</option>
+                    <option value="CONFIDENTIAL_TERM">Confidential Term</option>
+                  </select>
+                  <select
+                    value={newRosterEntityMode}
+                    onChange={(e) => setNewRosterEntityMode(e.target.value as 'redact' | 'allow')}
+                    className="px-2 py-1.5 rounded-lg bg-[#09090b] border border-white/[0.1] text-zinc-200 text-[11px] focus:outline-none"
+                  >
+                    <option value="redact">Always Redact</option>
+                    <option value="allow">Keep Visible</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newRosterEntityName.trim()) return;
+                      setEditConfidentialEntities((prev) => [
+                        ...prev,
+                        {
+                          id: `roster-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                          name: newRosterEntityName.trim(),
+                          category: newRosterEntityCategory,
+                          mode: newRosterEntityMode,
+                          source: 'manual',
+                        },
+                      ]);
+                      setNewRosterEntityName('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] border border-white/[0.1] text-[11px] text-zinc-100 font-medium"
+                  >
+                    + Add
+                  </button>
+                </div>
+
+                {editConfidentialEntities.length > 0 && (
+                  <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                    {editConfidentialEntities.map((entry) => {
+                      const isAllow = entry.mode === 'allow';
+                      return (
+                        <div
+                          key={entry.id}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#09090b] border border-white/[0.07] text-[11px]"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-zinc-100 font-medium truncate">{entry.name}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[9.5px] text-zinc-400 shrink-0">
+                              {entry.category.replace(/_/g, ' ')}
+                            </span>
+                            {entry.source && (
+                              <span className="text-[9.5px] text-zinc-500 shrink-0">
+                                {entry.source === 'document_scan'
+                                  ? 'Auto-detected'
+                                  : entry.source === 'caption'
+                                    ? 'Caption'
+                                    : 'Manual'}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditConfidentialEntities((prev) =>
+                                  prev.map((item) =>
+                                    item.id === entry.id
+                                      ? { ...item, mode: isAllow ? 'redact' : 'allow' }
+                                      : item
+                                  )
+                                )
+                              }
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-medium border transition ${
+                                isAllow
+                                  ? 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                                  : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                              }`}
+                            >
+                              {isAllow ? 'Keep Visible' : 'Redact'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditConfidentialEntities((prev) =>
+                                  prev.filter((item) => item.id !== entry.id)
+                                )
+                              }
+                              className="p-0.5 text-zinc-500 hover:text-rose-300 transition"
+                              aria-label={`Remove ${entry.name}`}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="flex items-center justify-between pt-3 border-t border-white/[0.07]">
@@ -3073,6 +3357,7 @@ export const App: React.FC = () => {
                       jurisdiction: editJurisdiction,
                       citationStyle: editCitationStyle,
                       folderPath: editFolderPath,
+                      confidentialEntities: editConfidentialEntities,
                       settled: editingMatter.settled,
                     });
                     setState(updated);
@@ -3587,27 +3872,40 @@ export const App: React.FC = () => {
                   setShowNewIssueModal(false);
 
                   if (initialInstruction && updated.activeIssueId) {
-                    setIsRunningTurn(true);
-                    setLiveProgress({
-                      matterId: targetMatterId,
-                      phase: 'assembling_prompt',
-                      statusText: `Drafting Case Issue "${newIssueTitle.trim()}"...`,
-                    });
-                    try {
-                      const afterTurn = await ipcBridge.runTurn({
-                        matterId: targetMatterId,
-                        issueId: updated.activeIssueId,
-                        userPrompt: initialInstruction,
-                        overrideReviewMode: turnReviewMode,
-                        overridePracticeAreaId: newIssuePracticeArea,
-                        overridePrimaryProvider: turnProvider,
-                        overridePrimaryModel: turnModel,
-                      });
-                      setState(afterTurn);
-                    } finally {
-                      setIsRunningTurn(false);
-                      setLiveProgress(null);
+                    if (state.privacyRoutingSettings?.preDispatchReviewEnabled) {
+                      setIsPreparingPreDispatch(true);
+                      try {
+                        const preview = await ipcBridge.prepareTurn({
+                          matterId: targetMatterId,
+                          issueId: updated.activeIssueId,
+                          userPrompt: initialInstruction,
+                          overrideReviewMode: turnReviewMode,
+                          overridePracticeAreaId: newIssuePracticeArea,
+                          overridePrimaryProvider: turnProvider,
+                          overridePrimaryModel: turnModel,
+                        });
+                        if (preview.requiresApproval) {
+                          setPreDispatchNewTerm('');
+                          setPreDispatchShowSystemPrompt(false);
+                          setPendingPreDispatch({
+                            payload: preview,
+                            extraEntities: [],
+                            overridePracticeArea: newIssuePracticeArea,
+                          });
+                          return;
+                        }
+                      } catch (err) {
+                        alert(`Confidentiality Review Error: ${(err as Error).message}`);
+                        return;
+                      } finally {
+                        setIsPreparingPreDispatch(false);
+                      }
                     }
+                    await executePromptTurn(initialInstruction, {
+                      matterId: targetMatterId,
+                      issueId: updated.activeIssueId,
+                      overridePracticeAreaId: newIssuePracticeArea,
+                    });
                   }
                 }}
                 className="px-4 py-1.5 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-xs transition"
@@ -3617,6 +3915,356 @@ export const App: React.FC = () => {
                   : newIssueForkFromMessageId
                   ? 'Spin Off Case Issue'
                   : 'Create Case Issue'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pre-Dispatch Confidentiality Review Gate Modal */}
+      {pendingPreDispatch && activeMatter && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+          <div className="w-full max-w-3xl max-h-[90vh] flex flex-col rounded-2xl bg-[#121216] border border-emerald-500/30 shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 bg-[#0e0e12]">
+              <div className="flex items-center gap-2.5">
+                <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-semibold text-zinc-100">
+                    Pre-Dispatch Confidentiality Review
+                  </h3>
+                  <p className="text-[11px] text-zinc-400">
+                    Confirm the redacted text below before transmitting to your connected AI agent.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 text-[11px]">
+                <span className="px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-mono">
+                  {pendingPreDispatch.payload.selectedProvider} / {pendingPreDispatch.payload.selectedModel}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-medium">
+                  {pendingPreDispatch.payload.piiAudit.entitiesDetectedCount} redacted
+                </span>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6 space-y-4 text-xs">
+              {/* Redacted Identifiers Table */}
+              <div className="space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Identifiers Replaced Locally (Stay on This Computer)
+                </div>
+                {pendingPreDispatch.payload.piiAudit.redactedEntries &&
+                pendingPreDispatch.payload.piiAudit.redactedEntries.length > 0 ? (
+                  <div className="overflow-x-auto rounded-lg border border-white/[0.08] bg-[#09090b]">
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead>
+                        <tr className="border-b border-white/[0.08] bg-white/[0.03] text-zinc-400">
+                          <th className="px-3 py-1.5 font-medium">Tag Sent</th>
+                          <th className="px-3 py-1.5 font-medium">Local Value</th>
+                          <th className="px-3 py-1.5 font-medium">Category</th>
+                          <th className="px-3 py-1.5 font-medium text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/[0.05]">
+                        {pendingPreDispatch.payload.piiAudit.redactedEntries.map((entry, idx) => (
+                          <tr key={`${entry.placeholder}-${idx}`}>
+                            <td className="px-3 py-1.5 font-mono text-amber-300">{entry.placeholder}</td>
+                            <td className="px-3 py-1.5 text-emerald-300 font-medium">{entry.localValue}</td>
+                            <td className="px-3 py-1.5 text-zinc-400">{entry.categoryLabel}</td>
+                            <td className="px-3 py-1.5 text-right">
+                              {entry.category !== 'BATES_PREFIX' && (
+                                <button
+                                  type="button"
+                                  disabled={isPreparingPreDispatch}
+                                  onClick={async () => {
+                                    const currentRoster = activeMatter.confidentialEntities ?? [];
+                                    const nextRoster: MatterConfidentialEntity[] = [
+                                      ...currentRoster.filter(
+                                        (e) =>
+                                          e.name.trim().toLowerCase() !==
+                                          entry.localValue.trim().toLowerCase()
+                                      ),
+                                      {
+                                        id: `allow-${Date.now()}-${idx}`,
+                                        name: entry.localValue,
+                                        category: toConfidentialEntityCategory(entry.category),
+                                        mode: 'allow',
+                                        source: 'manual',
+                                      },
+                                    ];
+                                    const nextExtras = pendingPreDispatch.extraEntities.filter(
+                                      (e) =>
+                                        e.name.trim().toLowerCase() !==
+                                        entry.localValue.trim().toLowerCase()
+                                    );
+                                    setIsPreparingPreDispatch(true);
+                                    try {
+                                      const updated = await ipcBridge.updateMatter({
+                                        matterId: activeMatter.id,
+                                        name: activeMatter.name,
+                                        clientName: activeMatter.clientName,
+                                        matterNumber: activeMatter.matterNumber,
+                                        practiceArea: activeMatter.practiceArea,
+                                        jurisdiction: activeMatter.jurisdiction,
+                                        citationStyle: activeMatter.citationStyle,
+                                        folderPath: activeMatter.folderPath,
+                                        confidentialEntities: nextRoster,
+                                        settled: activeMatter.settled,
+                                      });
+                                      setState(updated);
+                                      const reScrubbed = await ipcBridge.prepareTurn({
+                                        matterId: activeMatter.id,
+                                        issueId: pendingPreDispatch.payload.issueId,
+                                        userPrompt: pendingPreDispatch.payload.rawUserPrompt,
+                                        overrideReviewMode: turnReviewMode,
+                                        overridePracticeAreaId:
+                                          pendingPreDispatch.overridePracticeArea || turnPracticeArea,
+                                        overridePrimaryProvider: turnProvider,
+                                        overridePrimaryModel: turnModel,
+                                        extraConfidentialEntities: nextExtras,
+                                      });
+                                      setPendingPreDispatch({
+                                        ...pendingPreDispatch,
+                                        payload: reScrubbed,
+                                        extraEntities: nextExtras,
+                                      });
+                                    } catch (err) {
+                                      alert(`Allowlist Update Error: ${(err as Error).message}`);
+                                    } finally {
+                                      setIsPreparingPreDispatch(false);
+                                    }
+                                  }}
+                                  className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-[10px] text-amber-300"
+                                >
+                                  Keep Visible
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-lg bg-[#09090b] border border-white/[0.08] text-zinc-400 text-[11px]">
+                    No personal identifiers were detected in this turn.
+                  </div>
+                )}
+              </div>
+
+              {/* Add Redaction & Re-Scrub */}
+              <div className="p-3 rounded-lg bg-white/[0.03] border border-white/[0.08] space-y-2">
+                <div className="text-[11px] font-medium text-zinc-200">
+                  Add Redaction Before Sending
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={preDispatchNewTerm}
+                    onChange={(e) => setPreDispatchNewTerm(e.target.value)}
+                    placeholder="Add confidential name, company, location, or term..."
+                    className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg bg-[#09090b] border border-white/[0.1] text-zinc-100 text-[11px] focus:outline-none focus:border-white/[0.25]"
+                  />
+                  <select
+                    value={preDispatchNewCategory}
+                    onChange={(e) =>
+                      setPreDispatchNewCategory(e.target.value as ConfidentialEntityCategory)
+                    }
+                    className="px-2 py-1.5 rounded-lg bg-[#09090b] border border-white/[0.1] text-zinc-200 text-[11px]"
+                  >
+                    <option value="CONFIDENTIAL_TERM">Confidential Term</option>
+                    <option value="OPPOSING_PARTY">Opposing Party</option>
+                    <option value="WITNESS_NAME">Witness / Person</option>
+                    <option value="ORGANIZATION">Organization</option>
+                    <option value="LOCATION">Location</option>
+                    <option value="DATE">Calendar Date</option>
+                    <option value="FINANCIAL">Dollar / Account</option>
+                  </select>
+                  <label className="flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={preDispatchSaveToMatter}
+                      onChange={(e) => setPreDispatchSaveToMatter(e.target.checked)}
+                    />
+                    <span>Save to matter roster</span>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={isPreparingPreDispatch || !preDispatchNewTerm.trim()}
+                    onClick={async () => {
+                      const newTerm = preDispatchNewTerm.trim();
+                      if (!newTerm) return;
+                      const newEntity: MatterConfidentialEntity = {
+                        id: `predispatch-${Date.now()}`,
+                        name: newTerm,
+                        category: preDispatchNewCategory,
+                        mode: 'redact',
+                        source: 'manual',
+                      };
+                      const normalizedNew = newTerm.toLowerCase();
+                      const nextExtras = [
+                        ...pendingPreDispatch.extraEntities.filter(
+                          (e) => e.name.trim().toLowerCase() !== normalizedNew
+                        ),
+                        newEntity,
+                      ];
+                      setIsPreparingPreDispatch(true);
+                      try {
+                        if (preDispatchSaveToMatter) {
+                          const currentRoster = activeMatter.confidentialEntities ?? [];
+                          const nextRoster = [
+                            ...currentRoster.filter(
+                              (e) => e.name.trim().toLowerCase() !== normalizedNew
+                            ),
+                            newEntity,
+                          ];
+                          const updated = await ipcBridge.updateMatter({
+                            matterId: activeMatter.id,
+                            name: activeMatter.name,
+                            clientName: activeMatter.clientName,
+                            matterNumber: activeMatter.matterNumber,
+                            practiceArea: activeMatter.practiceArea,
+                            jurisdiction: activeMatter.jurisdiction,
+                            citationStyle: activeMatter.citationStyle,
+                            folderPath: activeMatter.folderPath,
+                            confidentialEntities: nextRoster,
+                            settled: activeMatter.settled,
+                          });
+                          setState(updated);
+                        }
+                        const reScrubbed = await ipcBridge.prepareTurn({
+                          matterId: activeMatter.id,
+                          issueId: pendingPreDispatch.payload.issueId,
+                          userPrompt: pendingPreDispatch.payload.rawUserPrompt,
+                          overrideReviewMode: turnReviewMode,
+                          overridePracticeAreaId:
+                            pendingPreDispatch.overridePracticeArea || turnPracticeArea,
+                          overridePrimaryProvider: turnProvider,
+                          overridePrimaryModel: turnModel,
+                          extraConfidentialEntities: nextExtras,
+                        });
+                        setPreDispatchNewTerm('');
+                        setPendingPreDispatch({
+                          ...pendingPreDispatch,
+                          payload: reScrubbed,
+                          extraEntities: nextExtras,
+                        });
+                      } catch (err) {
+                        alert(`Redaction Re-Scrub Error: ${(err as Error).message}`);
+                      } finally {
+                        setIsPreparingPreDispatch(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-[11px] font-semibold disabled:opacity-50"
+                  >
+                    Add & Re-Scrub
+                  </button>
+                </div>
+              </div>
+
+              {/* Exact Scrubbed Prompt */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Redacted Prompt Sent to Cloud Model
+                </div>
+                <pre className="p-3 rounded-lg bg-[#09090b] border border-white/[0.08] font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-36 overflow-y-auto">
+                  {pendingPreDispatch.payload.scrubbedPrompt}
+                </pre>
+              </div>
+
+              {/* Expandable Scrubbed System Instructions & Corpus */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setPreDispatchShowSystemPrompt((v) => !v)}
+                  className="text-[11px] text-indigo-300 hover:text-indigo-200 font-medium flex items-center gap-1"
+                >
+                  {preDispatchShowSystemPrompt ? (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {preDispatchShowSystemPrompt
+                      ? 'Hide redacted system instructions & exhibit excerpts'
+                      : 'Inspect redacted system instructions & exhibit excerpts'}
+                  </span>
+                </button>
+                {preDispatchShowSystemPrompt && (
+                  <div className="mt-2 space-y-2.5">
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Primary System Instructions
+                      </div>
+                      <pre className="p-3 rounded-lg bg-[#09090b] border border-white/[0.08] font-mono text-[10.5px] text-zinc-300 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                        {pendingPreDispatch.payload.scrubbedSystemPrompt}
+                      </pre>
+                    </div>
+                    {pendingPreDispatch.payload.scrubbedCitationAuditorSystemPrompt && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                          Citation Auditor Critic System Instructions
+                        </div>
+                        <pre className="p-3 rounded-lg bg-[#09090b] border border-white/[0.08] font-mono text-[10.5px] text-zinc-300 whitespace-pre-wrap break-words max-h-36 overflow-y-auto">
+                          {pendingPreDispatch.payload.scrubbedCitationAuditorSystemPrompt}
+                        </pre>
+                      </div>
+                    )}
+                    {pendingPreDispatch.payload.scrubbedOpposingCounselSystemPrompt && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                          Opposing Counsel Critic System Instructions
+                        </div>
+                        <pre className="p-3 rounded-lg bg-[#09090b] border border-white/[0.08] font-mono text-[10.5px] text-zinc-300 whitespace-pre-wrap break-words max-h-36 overflow-y-auto">
+                          {pendingPreDispatch.payload.scrubbedOpposingCounselSystemPrompt}
+                        </pre>
+                      </div>
+                    )}
+                    {pendingPreDispatch.payload.scrubbedCorpusPreview && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                          Exhibit & Tool Context Sent to Cloud
+                          {typeof pendingPreDispatch.payload.scrubbedCorpusTotalChars === 'number' &&
+                          pendingPreDispatch.payload.scrubbedCorpusTotalChars >
+                            pendingPreDispatch.payload.scrubbedCorpusPreview.length
+                            ? ` (showing first ${pendingPreDispatch.payload.scrubbedCorpusPreview.length.toLocaleString()} of ${pendingPreDispatch.payload.scrubbedCorpusTotalChars.toLocaleString()} chars)`
+                            : ''}
+                        </div>
+                        <pre className="p-3 rounded-lg bg-[#09090b] border border-white/[0.08] font-mono text-[10.5px] text-zinc-400 whitespace-pre-wrap break-words max-h-48 overflow-y-auto">
+                          {pendingPreDispatch.payload.scrubbedCorpusPreview}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="px-6 py-3.5 border-t border-white/[0.08] bg-[#0e0e12] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingPreDispatch(null)}
+                className="px-3.5 py-1.5 rounded-lg text-xs text-zinc-400 hover:text-zinc-100"
+              >
+                Cancel (Do Not Send)
+              </button>
+              <button
+                type="button"
+                disabled={isPreparingPreDispatch}
+                onClick={async () => {
+                  const chosen = pendingPreDispatch;
+                  setPendingPreDispatch(null);
+                  setPromptInput('');
+                  await executePromptTurn(chosen.payload.rawUserPrompt, {
+                    matterId: chosen.payload.matterId,
+                    issueId: chosen.payload.issueId,
+                    overridePracticeAreaId: chosen.overridePracticeArea,
+                    extraConfidentialEntities: chosen.extraEntities,
+                  });
+                }}
+                className="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs transition"
+              >
+                Approve & Send
               </button>
             </div>
           </div>

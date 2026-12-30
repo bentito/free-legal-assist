@@ -204,7 +204,7 @@ export function resolveAttorneyRedactedEntries(
 
     // 8. Extract Telephone Numbers
     const phoneRegex =
-      /(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g;
+      /(?<![A-Za-z0-9])(?:\+?1[-.\s])?(?:\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}|\d{3}[-.\s]\d{3}[-.\s]\d{4})(?![A-Za-z0-9])/g;
     let phoneIdx = 1;
     while ((m = phoneRegex.exec(corpus)) !== null) {
       addEntry(
@@ -388,7 +388,7 @@ export const RoutingDebugDrawer: React.FC<RoutingDebugDrawerProps> = ({
           <button
             onClick={onClearLogs}
             className="flex items-center gap-1 px-2.5 py-1 text-xs rounded bg-slate-800 hover:bg-red-950/40 text-slate-400 hover:text-red-300 border border-slate-700 transition"
-            title="Clear routing telemetry history"
+            title="Clear routing audit history"
           >
             <Trash2 className="w-3.5 h-3.5" />
             <span>Clear Logs</span>
@@ -464,7 +464,7 @@ export const RoutingDebugDrawer: React.FC<RoutingDebugDrawerProps> = ({
           <div className="overflow-y-auto flex-1 p-1.5 space-y-1">
             {recentLogs.length === 0 ? (
               <div className="p-4 text-center text-xs text-slate-500">
-                No routing decisions recorded yet. Submit a prompt to view live telemetry.
+                No routing decisions recorded yet. Submit a prompt to view live redaction audits.
               </div>
             ) : (
               recentLogs.map((log) => {
@@ -653,9 +653,21 @@ export const RoutingDebugDrawer: React.FC<RoutingDebugDrawerProps> = ({
                     </span>
                   </button>
                   {showRedactedPayload && (
-                    <pre className="mt-1.5 p-2.5 rounded bg-black/70 border border-slate-800 font-mono text-[10px] text-slate-300 whitespace-pre-wrap break-words max-h-28 overflow-y-auto">
-                      {activeLog.piiAudit.scrubbedPromptPreview}
-                    </pre>
+                    <div className="mt-1.5 space-y-2">
+                      <pre className="p-2.5 rounded bg-black/70 border border-slate-800 font-mono text-[10px] text-slate-300 whitespace-pre-wrap break-words max-h-28 overflow-y-auto">
+                        {activeLog.piiAudit.scrubbedPromptPreview}
+                      </pre>
+                      {activeLog.piiAudit.scrubbedSystemPromptPreview && (
+                        <div>
+                          <div className="text-[9.5px] uppercase tracking-wider text-slate-500 mb-1">
+                            Redacted System Instructions Sent to Cloud
+                          </div>
+                          <pre className="p-2.5 rounded bg-black/70 border border-slate-800 font-mono text-[10px] text-slate-300 whitespace-pre-wrap break-words max-h-28 overflow-y-auto">
+                            {activeLog.piiAudit.scrubbedSystemPromptPreview}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -669,24 +681,7 @@ export const RoutingDebugDrawer: React.FC<RoutingDebugDrawerProps> = ({
                   Rationale: {activeLog.classification.decisionReason}
                 </span>
               </div>
-              <div className="grid grid-cols-3 gap-2 pt-1 text-[11px]">
-                <div className="p-2 rounded bg-slate-900 border border-slate-800">
-                  <div className="flex justify-between text-slate-400 mb-1">
-                    <span>Local Private</span>
-                    <span className="font-mono text-cyan-300">
-                      {((activeLog.classification.onnxLogits.LOCAL_PRIVATE || 0) * 100).toFixed(1)}%
-                    </span>
-                  </div>
-                  <div className="w-full bg-slate-850 h-1.5 rounded-full overflow-hidden">
-                    <div
-                      className="bg-cyan-400 h-full rounded-full"
-                      style={{
-                        width: `${Math.round((activeLog.classification.onnxLogits.LOCAL_PRIVATE || 0) * 100)}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-
+              <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
                 <div className="p-2 rounded bg-slate-900 border border-slate-800">
                   <div className="flex justify-between text-slate-400 mb-1">
                     <span>Fast Economy</span>

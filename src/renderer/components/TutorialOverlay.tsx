@@ -325,7 +325,7 @@ export const TOUR_STEPS: TourStep[] = [
         cardPlacement: 'bottom-corner-right',
       },
       {
-        text: 'Privacy & Routing Policies: Choose between Dynamic Smart Routing (ONNX complexity triage), Force Frontier Reasoning, or Strict Local-Only (Air-Gapped) execution.',
+        text: 'Privacy & Routing Policies: Choose between Dynamic Smart Routing (local complexity triage) and Force Frontier Reasoning, with built-in on-device PII redaction and an optional Pre-Dispatch Review Gate.',
         targetSelector: '#tour-settings-privacy-panel',
         openDialog: 'settings',
         settingsTab: 'privacy_routing',

@@ -4,7 +4,11 @@ import {
   AgentProgressEvent,
   LegalMessage,
   LLMProviderId,
+  Matter,
+  MatterConfidentialEntity,
+  MatterDocument,
   PracticeAreaId,
+  PreDispatchReviewPayload,
   ToolCallRecord,
 } from '../../shared/types';
 import { LegalDatabase } from '../db/database';
@@ -31,92 +35,22 @@ export class LegalAgentLoop {
     return this.privacyRouter;
   }
 
-  async runTurn(params: {
-    matterId: string;
-    issueId?: string;
+  private async retrieveTurnContext(params: {
+    matter: Matter;
+    docs: MatterDocument[];
     userPrompt: string;
-    overrideReviewMode?: AdversarialReviewMode;
-    overridePracticeAreaId?: PracticeAreaId;
-    overridePrimaryProvider?: LLMProviderId;
-    overridePrimaryModel?: string;
-    onProgress?: (event: AgentProgressEvent) => void;
+    primaryModel: string;
+    emit?: (event: Omit<AgentProgressEvent, 'matterId'>) => void;
   }): Promise<{
-    userMessage: LegalMessage;
-    assistantMessage: LegalMessage;
+    toolCalls: ToolCallRecord[];
+    toolContextStr: string;
+    isVermontCriminal: boolean;
   }> {
-    const {
-      matterId,
-      issueId,
-      userPrompt,
-      overrideReviewMode,
-      overridePracticeAreaId,
-      overridePrimaryProvider,
-      overridePrimaryModel,
-      onProgress,
-    } = params;
-    const turnStartTime = Date.now();
-
-    const emit = (event: Omit<AgentProgressEvent, 'matterId'>) => {
-      onProgress?.({ matterId, ...event });
-    };
-
-    const matter = this.db.getMatter(matterId);
-    if (!matter) {
-      throw new Error(`Matter not found: ${matterId}`);
-    }
-
-    const activeIssue = issueId ? this.db.getIssue(issueId) : null;
-    const effectiveIssueId = activeIssue ? activeIssue.id : undefined;
-
-    // 1. Record User Prompt
-    const userMessage: LegalMessage = {
-      id: `msg-user-${Date.now()}`,
-      matterId,
-      issueId: effectiveIssueId,
-      role: 'user',
-      content: userPrompt,
-      toolCalls: [],
-      adversarialReviews: [],
-      createdAt: new Date().toISOString(),
-    };
-    this.db.insertMessage(userMessage);
-
-    // 2. Assemble Prompt for Matter & Practice Area
-    const promptSettings = this.db.getSystemPromptSettings();
-    const advConfig = {
-      ...this.db.getAdversarialConfig(),
-      ...(overrideReviewMode ? { mode: overrideReviewMode } : {}),
-      ...(overridePrimaryProvider
-        ? { primaryProvider: overridePrimaryProvider }
-        : {}),
-      ...(overridePrimaryModel ? { primaryModel: overridePrimaryModel } : {}),
-    };
-
-    const assembled = PromptAssembler.assembleForMatter(
-      promptSettings,
-      matter,
-      overridePracticeAreaId || activeIssue?.practiceArea
-    );
-
-    const issueScopeHeader = activeIssue
-      ? `\n\nFOCUSED CASE ISSUE: ${activeIssue.title}${
-          activeIssue.specialistRole ? ` (Counsel Focus: ${activeIssue.specialistRole})` : ''
-        }${activeIssue.description ? `\nIssue Scope: ${activeIssue.description}` : ''}`
-      : '';
-    assembled.primarySystemPrompt = `${assembled.primarySystemPrompt}${issueScopeHeader}`;
-
-    emit({
-      phase: 'assembling_prompt',
-      statusText: `Assembling ${assembled.profileName} System Prompt...`,
-      detailText: `Forum: ${matter.jurisdiction} • Task: ${assembled.practiceAreaName}`,
-    });
-
-    const assistantMessageId = `msg-assistant-${Date.now()}`;
+    const { matter, docs, userPrompt, primaryModel, emit } = params;
+    const matterId = matter.id;
     const toolCalls: ToolCallRecord[] = [];
-    const docs = this.db.listDocuments(matterId);
 
-    // 3. Grounded Matter Corpus & Legal Verification Tool Loop
-    emit({
+    emit?.({
       phase: 'executing_tools',
       statusText: 'Searching local Matter / Discovery Corpus & Bates-stamped record...',
       detailText: `Executing search_matter_corpus across ${docs.length} matter documents`,
@@ -126,10 +60,10 @@ export class LegalAgentLoop {
       matterId,
       'search_matter_corpus',
       { query: userPrompt },
-      advConfig.primaryModel
+      primaryModel
     );
     toolCalls.push(searchCall);
-    emit({
+    emit?.({
       phase: 'executing_tools',
       statusText: searchCall.resultSummary,
       toolCall: searchCall,
@@ -169,40 +103,321 @@ export class LegalAgentLoop {
       {
         citation: defaultCitationToVerify,
       },
-      advConfig.primaryModel
+      primaryModel
     );
     toolCalls.push(verifyCall);
-    emit({
+    emit?.({
       phase: 'executing_tools',
       statusText: verifyCall.resultSummary,
       toolCall: verifyCall,
     });
 
-    const isInformational = MultiLLMClient.isInformationalInquiry(userPrompt);
-
-    // Tool output & context extraction
     const toolContextStr = toolCalls
       .map((t) => `[TOOL ${t.toolName}]:\n${t.rawOutput}`)
       .join('\n\n');
 
-    // 3.5 Privileged PII Scrubbing Gateway & Embedded ONNX Model Router (Phase 2 Item 7)
+    return {
+      toolCalls,
+      toolContextStr,
+      isVermontCriminal,
+    };
+  }
+
+  private scrubToolArgs(
+    args: Record<string, unknown>,
+    scrubString: (val: string) => string
+  ): Record<string, unknown> {
+    const scrubValue = (value: unknown): unknown => {
+      if (typeof value === 'string') return scrubString(value);
+      if (Array.isArray(value)) return value.map(scrubValue);
+      if (value && typeof value === 'object') {
+        const next: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+          next[k] = scrubValue(v);
+        }
+        return next;
+      }
+      return value;
+    };
+    return scrubValue(args) as Record<string, unknown>;
+  }
+
+  /**
+   * Scans all matter documents locally via the pinned ONNX PII engine and merges
+   * newly discovered people, private organizations, and locations into the matter's
+   * Confidential Roster (preserving existing manual entries and 'allow' overrides).
+   */
+  async scanMatterDocumentsForConfidentialRoster(
+    matterId: string
+  ): Promise<MatterConfidentialEntity[]> {
+    const matter = this.db.getMatter(matterId);
+    if (!matter) {
+      throw new Error(`Matter not found: ${matterId}`);
+    }
+    const docs = this.db.listDocuments(matterId);
+    const scanned = await this.privacyRouter
+      .getPiiClassifier()
+      .scanDocumentsForRoster(matter, docs);
+
+    const existing = Array.isArray(matter.confidentialEntities)
+      ? [...matter.confidentialEntities]
+      : [];
+    const seen = new Set(existing.map((e) => e.name.trim().toLowerCase()));
+
+    for (const entry of scanned) {
+      const key = entry.name.trim().toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        existing.push(entry);
+      }
+    }
+
+    this.db.updateMatter({
+      matterId: matter.id,
+      name: matter.name,
+      clientName: matter.clientName,
+      matterNumber: matter.matterNumber,
+      practiceArea: matter.practiceArea,
+      jurisdiction: matter.jurisdiction,
+      citationStyle: matter.citationStyle,
+      folderPath: matter.folderPath,
+      confidentialEntities: existing,
+      settled: matter.settled,
+    });
+
+    return existing;
+  }
+
+  /**
+   * Read-only Pre-Dispatch Review Gate preparation:
+   * retrieves local matter context, runs fail-closed ONNX PII scrubbing across prompt,
+   * system prompts, corpus excerpts, filenames, and custom Bates prefixes WITHOUT
+   * writing messages or making any external model calls.
+   */
+  async prepareTurnForDispatch(params: {
+    matterId: string;
+    issueId?: string;
+    userPrompt: string;
+    overrideReviewMode?: AdversarialReviewMode;
+    overridePracticeAreaId?: PracticeAreaId;
+    overridePrimaryProvider?: LLMProviderId;
+    overridePrimaryModel?: string;
+    extraConfidentialEntities?: MatterConfidentialEntity[];
+  }): Promise<PreDispatchReviewPayload> {
+    const {
+      matterId,
+      issueId,
+      userPrompt,
+      overrideReviewMode,
+      overridePracticeAreaId,
+      overridePrimaryProvider,
+      overridePrimaryModel,
+      extraConfidentialEntities,
+    } = params;
+
+    const matter = this.db.getMatter(matterId);
+    if (!matter) {
+      throw new Error(`Matter not found: ${matterId}`);
+    }
+
+    const activeIssue = issueId ? this.db.getIssue(issueId) : null;
+    const effectiveIssueId = activeIssue ? activeIssue.id : undefined;
+    const promptSettings = this.db.getSystemPromptSettings();
+    const privacySettings = this.db.getPrivacyRoutingSettings();
+    const advConfig = {
+      ...this.db.getAdversarialConfig(),
+      ...(overrideReviewMode ? { mode: overrideReviewMode } : {}),
+      ...(overridePrimaryProvider
+        ? { primaryProvider: overridePrimaryProvider }
+        : {}),
+      ...(overridePrimaryModel ? { primaryModel: overridePrimaryModel } : {}),
+    };
+
+    const assembled = PromptAssembler.assembleForMatter(
+      promptSettings,
+      matter,
+      overridePracticeAreaId || activeIssue?.practiceArea
+    );
+    const issueScopeHeader = activeIssue
+      ? `\n\nFOCUSED CASE ISSUE: ${activeIssue.title}${
+          activeIssue.specialistRole ? ` (Counsel Focus: ${activeIssue.specialistRole})` : ''
+        }${activeIssue.description ? `\nIssue Scope: ${activeIssue.description}` : ''}`
+      : '';
+    assembled.primarySystemPrompt = `${assembled.primarySystemPrompt}${issueScopeHeader}`;
+
+    const docs = this.db.listDocuments(matterId);
+    const { toolContextStr } = await this.retrieveTurnContext({
+      matter,
+      docs,
+      userPrompt,
+      primaryModel: advConfig.primaryModel,
+    });
+
     const routingResult = await this.privacyRouter.evaluateAndScrub({
       matter,
       userPrompt,
       corpusExcerpts: toolContextStr,
+      systemPrompts: assembled,
+      documentFilenames: docs.map((d) => d.fileName),
+      extraConfidentialEntities,
+      turnNumber: this.db.listMessages(matterId).length + 1,
+      overrideProvider: advConfig.primaryProvider,
+      overrideModel: advConfig.primaryModel,
+      persistLog: false,
+    });
+
+    return {
+      matterId,
+      issueId: effectiveIssueId,
+      rawUserPrompt: userPrompt,
+      scrubbedPrompt: routingResult.scrubbedPrompt,
+      scrubbedSystemPrompt:
+        routingResult.scrubbedSystemPrompts?.primarySystemPrompt || '',
+      scrubbedCitationAuditorSystemPrompt:
+        routingResult.scrubbedSystemPrompts?.citationAuditorSystemPrompt || '',
+      scrubbedOpposingCounselSystemPrompt:
+        routingResult.scrubbedSystemPrompts?.opposingCounselSystemPrompt || '',
+      scrubbedCorpusPreview: routingResult.scrubbedCorpus.slice(0, 50000),
+      scrubbedCorpusTotalChars: routingResult.scrubbedCorpus.length,
+      selectedTier: routingResult.selectedTier,
+      selectedProvider: routingResult.selectedProvider || advConfig.primaryProvider,
+      selectedModel: routingResult.selectedModel,
+      requiresApproval: Boolean(privacySettings.preDispatchReviewEnabled),
+      piiAudit: routingResult.decisionLog.piiAudit,
+      decisionReason: routingResult.decisionLog.classification.decisionReason,
+    };
+  }
+
+  async runTurn(params: {
+    matterId: string;
+    issueId?: string;
+    userPrompt: string;
+    overrideReviewMode?: AdversarialReviewMode;
+    overridePracticeAreaId?: PracticeAreaId;
+    overridePrimaryProvider?: LLMProviderId;
+    overridePrimaryModel?: string;
+    extraConfidentialEntities?: MatterConfidentialEntity[];
+    onProgress?: (event: AgentProgressEvent) => void;
+  }): Promise<{
+    userMessage: LegalMessage;
+    assistantMessage: LegalMessage;
+  }> {
+    const {
+      matterId,
+      issueId,
+      userPrompt,
+      overrideReviewMode,
+      overridePracticeAreaId,
+      overridePrimaryProvider,
+      overridePrimaryModel,
+      extraConfidentialEntities,
+      onProgress,
+    } = params;
+    const turnStartTime = Date.now();
+
+    const emit = (event: Omit<AgentProgressEvent, 'matterId'>) => {
+      onProgress?.({ matterId, ...event });
+    };
+
+    const matter = this.db.getMatter(matterId);
+    if (!matter) {
+      throw new Error(`Matter not found: ${matterId}`);
+    }
+
+    const activeIssue = issueId ? this.db.getIssue(issueId) : null;
+    const effectiveIssueId = activeIssue ? activeIssue.id : undefined;
+
+    // 1. Prepare User Prompt (persisted only after fail-closed PII scrubbing succeeds)
+    const userMessage: LegalMessage = {
+      id: `msg-user-${Date.now()}`,
+      matterId,
+      issueId: effectiveIssueId,
+      role: 'user',
+      content: userPrompt,
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date().toISOString(),
+    };
+
+    // 2. Assemble Prompt for Matter & Practice Area
+    const promptSettings = this.db.getSystemPromptSettings();
+    const advConfig = {
+      ...this.db.getAdversarialConfig(),
+      ...(overrideReviewMode ? { mode: overrideReviewMode } : {}),
+      ...(overridePrimaryProvider
+        ? { primaryProvider: overridePrimaryProvider }
+        : {}),
+      ...(overridePrimaryModel ? { primaryModel: overridePrimaryModel } : {}),
+    };
+
+    const assembled = PromptAssembler.assembleForMatter(
+      promptSettings,
+      matter,
+      overridePracticeAreaId || activeIssue?.practiceArea
+    );
+
+    const issueScopeHeader = activeIssue
+      ? `\n\nFOCUSED CASE ISSUE: ${activeIssue.title}${
+          activeIssue.specialistRole ? ` (Counsel Focus: ${activeIssue.specialistRole})` : ''
+        }${activeIssue.description ? `\nIssue Scope: ${activeIssue.description}` : ''}`
+      : '';
+    assembled.primarySystemPrompt = `${assembled.primarySystemPrompt}${issueScopeHeader}`;
+
+    emit({
+      phase: 'assembling_prompt',
+      statusText: `Assembling ${assembled.profileName} System Prompt...`,
+      detailText: `Forum: ${matter.jurisdiction} • Task: ${assembled.practiceAreaName}`,
+    });
+
+    const assistantMessageId = `msg-assistant-${Date.now()}`;
+    const docs = this.db.listDocuments(matterId);
+
+    // 3. Grounded Matter Corpus & Legal Verification Tool Loop
+    const { toolCalls, toolContextStr, isVermontCriminal } =
+      await this.retrieveTurnContext({
+        matter,
+        docs,
+        userPrompt,
+        primaryModel: advConfig.primaryModel,
+        emit,
+      });
+
+    const isInformational = MultiLLMClient.isInformationalInquiry(userPrompt);
+
+    // 3.5 Fail-Closed On-Device ONNX PII Shield & Deterministic Smart Routing
+    const routingResult = await this.privacyRouter.evaluateAndScrub({
+      matter,
+      userPrompt,
+      corpusExcerpts: toolContextStr,
+      systemPrompts: assembled,
+      documentFilenames: docs.map((d) => d.fileName),
+      extraConfidentialEntities,
       turnNumber: this.db.listMessages(matterId).length + 1,
       overrideProvider: advConfig.primaryProvider,
       overrideModel: advConfig.primaryModel,
     });
 
+    // Record user prompt only after fail-closed PII engine and leak guard succeed
+    this.db.insertMessage(userMessage);
+
     const { scrubbedPrompt, scrubbedCorpus, vault, decisionLog, selectedTier } = routingResult;
+    const scrubbedAssembled = routingResult.scrubbedSystemPrompts
+      ? {
+          ...assembled,
+          primarySystemPrompt: routingResult.scrubbedSystemPrompts.primarySystemPrompt,
+          citationAuditorSystemPrompt:
+            routingResult.scrubbedSystemPrompts.citationAuditorSystemPrompt,
+          opposingCounselSystemPrompt:
+            routingResult.scrubbedSystemPrompts.opposingCounselSystemPrompt,
+        }
+      : assembled;
     const effectivePrimaryModel = routingResult.selectedModel;
     const effectivePrimaryProvider = routingResult.selectedProvider || advConfig.primaryProvider;
 
     emit({
       phase: 'assembling_prompt',
-      statusText: `Privileged PII Shield: ${decisionLog.piiAudit.entitiesDetectedCount} entity token(s) scrubbed \u2022 Route: ${selectedTier}`,
-      detailText: `Intent: ${decisionLog.classification.inferredIntent} \u2022 Model: ${effectivePrimaryModel} (Est. Savings: $${decisionLog.costEstimate.estimatedSavingsUSD.toFixed(4)})`,
+      statusText: `Privileged PII Shield: ${decisionLog.piiAudit.entitiesDetectedCount} identifier(s) redacted \u2022 Route: ${selectedTier}`,
+      detailText: `Task: ${decisionLog.classification.inferredIntent} \u2022 Model: ${effectivePrimaryModel} (Est. Savings: $${decisionLog.costEstimate.estimatedSavingsUSD.toFixed(4)})`,
     });
 
     // 4. Primary Model Drafting Pass
@@ -224,26 +439,31 @@ export class LegalAgentLoop {
 
     if (hasLivePrimary) {
       try {
+        const primaryUserPayload = `MATTER RECORD EVIDENCE & MCP AUTHORITY VERIFICATION:\n${scrubbedCorpus}\n\nATTORNEY INSTRUCTION:\n${scrubbedPrompt}`;
+        vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, primaryUserPayload]);
         const liveRes = await this.llmClient.generateText({
           provider: effectivePrimaryProvider,
           model: effectivePrimaryModel,
-          systemPrompt: assembled.primarySystemPrompt,
-          userPrompt: `MATTER RECORD EVIDENCE & MCP AUTHORITY VERIFICATION:\n${scrubbedCorpus}\n\nATTORNEY INSTRUCTION:\n${scrubbedPrompt}`,
+          systemPrompt: scrubbedAssembled.primarySystemPrompt,
+          userPrompt: primaryUserPayload,
         });
         if (liveRes.text && liveRes.text.trim().length > 0) {
           candidateDraft = liveRes.text.trim();
           if (MultiLLMClient.isDraftCutOff(candidateDraft, userPrompt)) {
             try {
+              const safePartial = vault.scrub(candidateDraft).scrubbedText;
+              const contPayload = [
+                `MATTER RECORD EVIDENCE & MCP AUTHORITY VERIFICATION:\n${scrubbedCorpus}`,
+                `ATTORNEY INSTRUCTION:\n${scrubbedPrompt}`,
+                `PARTIAL DRAFT ALREADY GENERATED (CUT OFF MID-DOCUMENT):\n${safePartial}`,
+                `Continue and complete the remainder of the legal work product in full (including all factual allegations with Bates pinpoints, all counts/causes of action, and the prayer for relief) without repeating the text already generated above.`,
+              ].join('\n\n');
+              vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, contPayload]);
               const contRes = await this.llmClient.generateText({
                 provider: effectivePrimaryProvider,
                 model: effectivePrimaryModel,
-                systemPrompt: assembled.primarySystemPrompt,
-                userPrompt: [
-                  `MATTER RECORD EVIDENCE & MCP AUTHORITY VERIFICATION:\n${scrubbedCorpus}`,
-                  `ATTORNEY INSTRUCTION:\n${scrubbedPrompt}`,
-                  `PARTIAL DRAFT ALREADY GENERATED (CUT OFF MID-DOCUMENT):\n${candidateDraft}`,
-                  `Continue and complete the remainder of the legal work product in full (including all factual allegations with Bates pinpoints, all counts/causes of action, and the prayer for relief) without repeating the text already generated above.`,
-                ].join('\n\n'),
+                systemPrompt: scrubbedAssembled.primarySystemPrompt,
+                userPrompt: contPayload,
               });
               if (contRes.text && contRes.text.trim().length > 0) {
                 candidateDraft = `${candidateDraft.trimEnd()}\n\n${contRes.text.trim()}`;
@@ -261,6 +481,14 @@ export class LegalAgentLoop {
                 isRevisionPass: false,
               });
               candidateDraft = completed.draftText;
+              const extraFromCompletion = await this.privacyRouter
+                .getPiiClassifier()
+                .extractContextualEntities(candidateDraft, {
+                  allowlist: vault.getAllowlistSet(),
+                });
+              if (extraFromCompletion.length > 0) {
+                vault.registerMatterRoster(matter, extraFromCompletion);
+              }
             }
           }
         } else {
@@ -316,8 +544,7 @@ export class LegalAgentLoop {
       }
     } else if (
       !process.env.VITEST &&
-      effectivePrimaryProvider !== 'legal-simulator' &&
-      selectedTier !== 'LOCAL_PRIVATE'
+      effectivePrimaryProvider !== 'legal-simulator'
     ) {
       primaryCallFailed = true;
       const missingCredErr = `[${effectivePrimaryProvider.toUpperCase()} Configuration Error (${effectivePrimaryModel})]: No active API key or authenticated agent session found for ${effectivePrimaryProvider}.`;
@@ -369,17 +596,30 @@ export class LegalAgentLoop {
 
       const scrubbedToolCalls: ToolCallRecord[] = toolCalls.map((tc) => ({
         ...tc,
+        args: this.scrubToolArgs(
+          tc.args || {},
+          (val) => vault.scrub(val).scrubbedText
+        ),
         rawOutput: vault.scrub(tc.rawOutput || '').scrubbedText,
       }));
+
+      const safeCandidateDraft = vault.scrub(candidateDraft).scrubbedText;
+      vault.assertNoLeaks([
+        scrubbedAssembled.citationAuditorSystemPrompt,
+        scrubbedAssembled.opposingCounselSystemPrompt,
+        scrubbedPrompt,
+        safeCandidateDraft,
+        ...scrubbedToolCalls.map((tc) => `${JSON.stringify(tc.args)}\n${tc.rawOutput}`),
+      ]);
 
       const gateResult = await this.adversarialCoordinator.runAdversarialGate({
         messageId: assistantMessageId,
         round: 1,
         userPrompt: scrubbedPrompt,
-        candidateDraft,
+        candidateDraft: safeCandidateDraft,
         toolCalls: scrubbedToolCalls,
         matter,
-        assembledPrompts: assembled,
+        assembledPrompts: scrubbedAssembled,
         config: advConfig,
       });
 
@@ -429,18 +669,23 @@ export class LegalAgentLoop {
                   `${i + 1}. [${o.category}] (${o.location}): ${o.critique}\n   Required Fix: ${o.requiredFix}`
               )
               .join('\n');
+            const safeObjectionsFormatted = vault.scrub(objectionsFormatted).scrubbedText;
+
+            const safeDraftForRevision = vault.scrub(candidateDraft).scrubbedText;
+            const revUserPayload = [
+              `ORIGINAL ATTORNEY PROMPT:\n${scrubbedPrompt}`,
+              `RETRIEVED RECORD:\n${scrubbedCorpus}`,
+              `YOUR INITIAL CANDIDATE DRAFT:\n${safeDraftForRevision}`,
+              `MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE:\n${safeObjectionsFormatted}`,
+              `Produce the COMPLETE, final, verified legal work product in full (including caption, all factual allegations with exact Bates pinpoints, all counts/causes of action, and prayer for relief), curing every objection above. Output the entire pleading directly in your response without omitting or truncating any section.`,
+            ].join('\n\n');
+            vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, revUserPayload]);
 
             const revRes = await this.llmClient.generateText({
               provider: effectivePrimaryProvider,
               model: effectivePrimaryModel,
-              systemPrompt: assembled.primarySystemPrompt,
-              userPrompt: [
-                `ORIGINAL ATTORNEY PROMPT:\n${scrubbedPrompt}`,
-                `RETRIEVED RECORD:\n${scrubbedCorpus}`,
-                `YOUR INITIAL CANDIDATE DRAFT:\n${candidateDraft}`,
-                `MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE:\n${objectionsFormatted}`,
-                `Produce the COMPLETE, final, verified legal work product in full (including caption, all factual allegations with exact Bates pinpoints, all counts/causes of action, and prayer for relief), curing every objection above. Output the entire pleading directly in your response without omitting or truncating any section.`,
-              ].join('\n\n'),
+              systemPrompt: scrubbedAssembled.primarySystemPrompt,
+              userPrompt: revUserPayload,
             });
             const revTrimmed = (revRes.text || '').trim();
             if (revTrimmed.length > 0) {
