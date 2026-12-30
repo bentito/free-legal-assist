@@ -31,8 +31,8 @@ Our security model is built around **local-first control and transparency**.
 
 | Version | Supported |
 | :--- | :--- |
-| **0.10.x (Latest)** | ✅ Yes |
-| < 0.10.0 | ❌ Upgrade to latest release |
+| **0.11.x (Latest)** | ✅ Yes |
+| < 0.11.0 | ❌ Upgrade to latest release |
 
 ---
 
