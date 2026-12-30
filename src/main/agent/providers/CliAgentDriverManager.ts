@@ -109,6 +109,7 @@ export class CliAgentDriverManager {
             ],
             {
               encoding: 'utf8',
+              env: this.getExtendedPathEnv(),
               cwd: this.getSafeFallbackCwd(),
               stdio: ['ignore', 'pipe', 'ignore'],
               timeout: 2500,
@@ -254,6 +255,78 @@ export class CliAgentDriverManager {
     }
   }
 
+  private static readonly EPHEMERAL_HARNESS_TMP_RE =
+    /antigravity-tmp|[\\/]run-[A-Z0-9_-]+/i;
+
+  private static isWritableDirectory(dir: string): boolean {
+    if (!dir) return false;
+    try {
+      if (!fs.existsSync(dir)) return false;
+      if (!fs.statSync(dir).isDirectory()) return false;
+      fs.accessSync(dir, fs.constants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Resolves a guaranteed-existing, writable base temporary directory for CLI agent execution.
+   * Guards against inherited ephemeral harness temp directories (such as
+   * `antigravity-tmp/.../run-XXXXXX`) or deleted stale directories.
+   */
+  static getSafeTmpBaseDir(): string {
+    const rawTmp = os.tmpdir();
+    const systemFallback =
+      process.platform === 'win32'
+        ? path.join(os.homedir(), 'AppData', 'Local', 'Temp')
+        : '/tmp';
+
+    if (
+      rawTmp &&
+      !this.EPHEMERAL_HARNESS_TMP_RE.test(rawTmp) &&
+      this.isWritableDirectory(rawTmp)
+    ) {
+      return rawTmp;
+    }
+
+    try {
+      if (!fs.existsSync(systemFallback)) {
+        fs.mkdirSync(systemFallback, { recursive: true });
+      }
+      if (this.isWritableDirectory(systemFallback)) {
+        return systemFallback;
+      }
+    } catch {
+      // fall through to last-resort attempt on rawTmp
+    }
+
+    if (rawTmp) {
+      try {
+        if (!fs.existsSync(rawTmp)) {
+          fs.mkdirSync(rawTmp, { recursive: true });
+        }
+        if (this.isWritableDirectory(rawTmp)) {
+          return rawTmp;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return systemFallback;
+  }
+
+  /**
+   * Creates a temporary directory after ensuring the parent base temp directory exists on disk.
+   */
+  static createSafeTempDir(prefix = 'lexharness-'): string {
+    const baseDir = this.getSafeTmpBaseDir();
+    if (!fs.existsSync(baseDir)) {
+      fs.mkdirSync(baseDir, { recursive: true });
+    }
+    return fs.mkdtempSync(path.join(baseDir, prefix));
+  }
+
   /**
    * Provides an isolated fallback working directory for CLI agent subprocesses
    * (e.g. `codex exec`, `claude -p`, `agy`), preventing them from executing in
@@ -261,14 +334,15 @@ export class CliAgentDriverManager {
    * permission prompts across ~/Downloads, ~/Documents, and ~/Desktop.
    */
   static getSafeFallbackCwd(): string {
-    const candidate = path.join(os.tmpdir(), 'lexharness-agent-sandbox');
+    const baseTmp = this.getSafeTmpBaseDir();
+    const candidate = path.join(baseTmp, 'lexharness-agent-sandbox');
     try {
       if (!fs.existsSync(candidate)) {
         fs.mkdirSync(candidate, { recursive: true });
       }
       return candidate;
     } catch {
-      return os.tmpdir();
+      return baseTmp;
     }
   }
 
@@ -296,9 +370,23 @@ export class CliAgentDriverManager {
       .filter(Boolean)
       .join(sep);
 
+    const safeTmp = this.getSafeTmpBaseDir();
+    const rawTmpEnv = isWin
+      ? process.env.TEMP || process.env.TMP || process.env.TMPDIR || ''
+      : process.env.TMPDIR || process.env.TMP || process.env.TEMP || '';
+    const hasStaleOrEphemeralTmp =
+      !rawTmpEnv ||
+      this.EPHEMERAL_HARNESS_TMP_RE.test(rawTmpEnv) ||
+      !this.isWritableDirectory(rawTmpEnv);
+
     return {
       ...process.env,
       PATH: mergedPath,
+      ...(hasStaleOrEphemeralTmp
+        ? isWin
+          ? { TEMP: safeTmp, TMP: safeTmp, TMPDIR: safeTmp }
+          : { TMPDIR: safeTmp }
+        : {}),
     };
   }
 
@@ -906,7 +994,7 @@ export class CliAgentDriverManager {
     cwd?: string;
     codexConfigFlags?: string[];
   }): Promise<string> {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexharness-codex-'));
+    const tmpDir = this.createSafeTempDir('lexharness-codex-');
     const outputPath = path.join(tmpDir, 'last-message.txt');
 
     // If the requested model (e.g. o4-mini) is not supported under the user's Codex account auth,

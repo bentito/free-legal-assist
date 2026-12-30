@@ -615,27 +615,34 @@ export class MultiLLMClient {
             .join('\n\n')
         : `1. Plaintiff incorporates the factual allegations, notice, and damages documented in the matter record for **${matter.name}** (${matter.clientName}) [${primaryExhibit?.batesRange ?? 'DOC-0001'}].`;
 
-    // Strip any broken trailing heading or mid-word line at the end of partialDraft
-    const rawLines = trimmedPartial.split(/\r?\n/);
-    while (rawLines.length > 0) {
-      const tail = rawLines[rawLines.length - 1].trim();
-      if (!tail) {
-        rawLines.pop();
-        continue;
-      }
-      if (
-        /^#{1,6}\s+/.test(tail) ||
-        /^[-*_]{3,}$/.test(tail) ||
-        /^COMPLAINT\s+FOR\b/i.test(tail) ||
-        /\b(?:FOR|AND|OR|OF|TO|IN|THE|WITH|BY|UNDER|PURSUANT|[A-Z])\s*$/.test(tail)
-      ) {
-        rawLines.pop();
+    const wasActuallyCutOff = MultiLLMClient.isDraftCutOff(
+      trimmedPartial,
+      userPrompt
+    );
+
+    // Strip any broken trailing heading or mid-word line ONLY when the draft was actually cut off
+    let cleanedPrefix = trimmedPartial;
+    if (wasActuallyCutOff) {
+      const rawLines = trimmedPartial.split(/\r?\n/);
+      while (rawLines.length > 0) {
+        const tail = rawLines[rawLines.length - 1].trim();
+        if (!tail) {
+          rawLines.pop();
+          continue;
+        }
+        if (
+          /^#{1,6}\s+/.test(tail) ||
+          /^[-*_]{3,}$/.test(tail) ||
+          /^COMPLAINT\s+FOR\b/i.test(tail) ||
+          /\b(?:FOR|AND|OR|OF|TO|IN|THE|WITH|BY|UNDER|PURSUANT|[A-Z])\s*$/.test(tail)
+        ) {
+          rawLines.pop();
+          break;
+        }
         break;
       }
-      break;
+      cleanedPrefix = rawLines.join('\n').trim();
     }
-
-    const cleanedPrefix = rawLines.join('\n').trim();
     const lowerPrefix = cleanedPrefix.toLowerCase();
 
     const courtMatch =
@@ -645,47 +652,85 @@ export class MultiLLMClient {
     const targetForum = courtMatch.trim();
 
     const sectionsToAppend: string[] = [];
+    const isComplaintOrPetition = /\b(complaint|petition)\b/i.test(userPrompt);
 
-    if (!lowerPrefix.includes('complaint for damages') && /\b(complaint|petition)\b/i.test(userPrompt)) {
-      sectionsToAppend.push(
-        `### COMPLAINT FOR DAMAGES AND DEMAND FOR JURY TRIAL\n\nCOMES NOW Plaintiff **${matter.clientName}**, by and through undersigned counsel, and for this Complaint against Defendant based upon the evidentiary record in **${primaryExhibit?.title ?? matter.name}** [${primaryExhibit?.batesRange ?? 'DOC-0001'}], states and alleges as follows:`
-      );
-    }
+    if (wasActuallyCutOff) {
+      if (
+        !lowerPrefix.includes('complaint for damages') &&
+        isComplaintOrPetition
+      ) {
+        sectionsToAppend.push(
+          `### COMPLAINT FOR DAMAGES AND DEMAND FOR JURY TRIAL\n\nCOMES NOW Plaintiff **${matter.clientName}**, by and through undersigned counsel, and for this Complaint against Defendant based upon the evidentiary record in **${primaryExhibit?.title ?? matter.name}** [${primaryExhibit?.batesRange ?? 'DOC-0001'}], states and alleges as follows:`
+        );
+      }
 
-    if (!lowerPrefix.includes('jurisdiction and venue') && !lowerPrefix.includes('parties')) {
-      sectionsToAppend.push(
-        `### I. PARTIES, JURISDICTION, AND VENUE\n\n1. **Plaintiff**: Plaintiff **${matter.clientName}** brings this action based on the events, injuries, and damages documented in **${primaryExhibit?.title ?? matter.name}** [${primaryExhibit?.batesRange ?? 'DOC-0001'}].\n\n2. **Jurisdiction & Venue**: Jurisdiction and venue are proper in **${targetForum}** pursuant to governing forum rules because the cause of action arose within the forum's territorial jurisdiction and the amount in controversy satisfies the Court's jurisdictional threshold [${primaryExhibit?.batesRange ?? 'DOC-0001'}].`
-      );
-    }
+      if (
+        isComplaintOrPetition &&
+        !lowerPrefix.includes('jurisdiction and venue') &&
+        !lowerPrefix.includes('parties')
+      ) {
+        sectionsToAppend.push(
+          `### I. PARTIES, JURISDICTION, AND VENUE\n\n1. **Plaintiff**: Plaintiff **${matter.clientName}** brings this action based on the events, injuries, and damages documented in **${primaryExhibit?.title ?? matter.name}** [${primaryExhibit?.batesRange ?? 'DOC-0001'}].\n\n2. **Jurisdiction & Venue**: Jurisdiction and venue are proper in **${targetForum}** pursuant to governing forum rules because the cause of action arose within the forum's territorial jurisdiction and the amount in controversy satisfies the Court's jurisdictional threshold [${primaryExhibit?.batesRange ?? 'DOC-0001'}].`
+        );
+      }
 
-    if (!lowerPrefix.includes('statement of facts') && !lowerPrefix.includes('factual allegations')) {
-      sectionsToAppend.push(
-        `### II. STATEMENT OF MATERIAL FACTS\n\n${factualAllegationsMd}`
-      );
-    }
+      if (
+        !lowerPrefix.includes('statement of facts') &&
+        !lowerPrefix.includes('factual allegations') &&
+        !lowerPrefix.includes('factual background')
+      ) {
+        sectionsToAppend.push(
+          `### II. STATEMENT OF MATERIAL FACTS\n\n${factualAllegationsMd}`
+        );
+      }
 
-    if (!lowerPrefix.includes('count i') && !lowerPrefix.includes('cause of action') && !lowerPrefix.includes('causes of action')) {
-      sectionsToAppend.push(
-        `### III. CAUSES OF ACTION\n\n#### COUNT I — CAUSE OF ACTION GROUNDED IN MATTER RECORD (${primaryExhibit?.batesRange ?? 'DOC-0001'})\n\n1. Plaintiff realleges and incorporates by reference every preceding paragraph as though fully set forth herein.\n\n2. As established in **${primaryExhibit?.title ?? matter.name}** [${primaryExhibit?.batesRange ?? 'DOC-0001'}], Defendant owed a legal duty of care and performance, breached that duty through the acts and omissions detailed in the record, and directly and proximately caused substantial damages to **${matter.clientName}**.\n\n3. Plaintiff provided formal demand and itemization of damages as set forth in **${primaryExhibit?.title ?? 'Matter Demand Record'}** [${primaryExhibit?.batesRange ?? 'DOC-0001'}], which remains unresolved.`
-      );
-    }
+      if (
+        isComplaintOrPetition &&
+        !lowerPrefix.includes('count i') &&
+        !lowerPrefix.includes('cause of action') &&
+        !lowerPrefix.includes('causes of action')
+      ) {
+        sectionsToAppend.push(
+          `### III. CAUSES OF ACTION\n\n#### COUNT I — CAUSE OF ACTION GROUNDED IN MATTER RECORD (${primaryExhibit?.batesRange ?? 'DOC-0001'})\n\n1. Plaintiff realleges and incorporates by reference every preceding paragraph as though fully set forth herein.\n\n2. As established in **${primaryExhibit?.title ?? matter.name}** [${primaryExhibit?.batesRange ?? 'DOC-0001'}], Defendant owed a legal duty of care and performance, breached that duty through the acts and omissions detailed in the record, and directly and proximately caused substantial damages to **${matter.clientName}**.\n\n3. Plaintiff provided formal demand and itemization of damages as set forth in **${primaryExhibit?.title ?? 'Matter Demand Record'}** [${primaryExhibit?.batesRange ?? 'DOC-0001'}], which remains unresolved.`
+        );
+      }
 
-    if (!lowerPrefix.includes('wherefore') && !lowerPrefix.includes('prayer for relief')) {
-      sectionsToAppend.push(
-        `### IV. PRAYER FOR RELIEF & JURY DEMAND\n\n**WHEREFORE**, premises considered, Plaintiff **${matter.clientName}** respectfully prays that this Honorable Court:\n\n1. Issue process requiring Defendant to answer this Complaint within the time prescribed by law;\n2. Award Plaintiff full compensatory, special, and general damages in an amount supported by **${primaryExhibit?.title ?? matter.name}** [${primaryExhibit?.batesRange ?? 'DOC-0001'}], together with pre-judgment and post-judgment interest and costs; and\n3. Empanel a jury to try all issues of fact so triable, and grant such other and further relief to which Plaintiff may be justly entitled.`
-      );
+      if (
+        !lowerPrefix.includes('wherefore') &&
+        !lowerPrefix.includes('prayer for relief') &&
+        !lowerPrefix.includes('conclusion') &&
+        !lowerPrefix.includes('relief requested')
+      ) {
+        sectionsToAppend.push(
+          isComplaintOrPetition
+            ? `### IV. PRAYER FOR RELIEF & JURY DEMAND\n\n**WHEREFORE**, premises considered, Plaintiff **${matter.clientName}** respectfully prays that this Honorable Court:\n\n1. Issue process requiring Defendant to answer this Complaint within the time prescribed by law;\n2. Award Plaintiff full compensatory, special, and general damages in an amount supported by **${primaryExhibit?.title ?? matter.name}** [${primaryExhibit?.batesRange ?? 'DOC-0001'}], together with pre-judgment and post-judgment interest and costs; and\n3. Empanel a jury to try all issues of fact so triable, and grant such other and further relief to which Plaintiff may be justly entitled.`
+            : `### CONCLUSION & RELIEF REQUESTED\n\n**WHEREFORE**, based upon the foregoing record evidence and controlling authorities in **${targetForum}**, Counsel for **${matter.clientName}** respectfully requests that this Honorable Court grant the relief requested herein.`
+        );
+      }
     }
 
     if (isRevisionPass && objectionsToCure && objectionsToCure.length > 0) {
-      const curedSummary = objectionsToCure
-        .map(
-          (o, idx) =>
-            `${idx + 1}. **Cured [${o.category}] (${o.location})**: ${o.requiredFix}`
-        )
-        .join('\n');
-      sectionsToAppend.push(
-        `---\n\n### Revisions Applied After Multi-LLM Adversarial Gate\n\n${curedSummary}`
-      );
+      if (wasActuallyCutOff) {
+        const curedSummary = objectionsToCure
+          .map(
+            (o, idx) =>
+              `${idx + 1}. **Cured [${o.category}] (${o.location})**: ${o.requiredFix}`
+          )
+          .join('\n');
+        sectionsToAppend.push(
+          `---\n\n### Revisions Applied After Multi-LLM Adversarial Gate\n\n${curedSummary}`
+        );
+      } else {
+        const pendingSummary = objectionsToCure
+          .map(
+            (o, idx) =>
+              `${idx + 1}. **Pending Review [${o.category}] (${o.location})**: ${o.requiredFix}`
+          )
+          .join('\n');
+        sectionsToAppend.push(
+          `---\n\n### Uncured Adversarial Review Objections (Manual Review Required)\n\n${pendingSummary}`
+        );
+      }
     }
 
     const completedText = [cleanedPrefix, ...sectionsToAppend]
@@ -695,7 +740,9 @@ export class MultiLLMClient {
     return {
       draftText: completedText,
       proposedRedlineContent: completedText,
-      proposedRedlineRationale: `Completed full legal pleading and cured ${(objectionsToCure || []).length} adversarial review objection(s) grounded in ${primaryExhibit?.title ?? matter.name} [${primaryExhibit?.batesRange ?? 'DOC-0001'}].`,
+      proposedRedlineRationale: wasActuallyCutOff
+        ? `Completed full legal pleading and cured ${(objectionsToCure || []).length} adversarial review objection(s) grounded in ${primaryExhibit?.title ?? matter.name} [${primaryExhibit?.batesRange ?? 'DOC-0001'}].`
+        : `Preserved complete draft with ${(objectionsToCure || []).length} pending adversarial review objection(s) for manual review.`,
     };
   }
 

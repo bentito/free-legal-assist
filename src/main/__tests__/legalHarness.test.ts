@@ -1484,4 +1484,199 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
     expect(shouldShowReleaseNotesPopover(available)).toBe(true);
     expect(shouldShowReleaseNotesPopover(downloaded)).toBe(true);
   });
+
+  it('recovers from deleted or ephemeral TMPDIR paths in CliAgentDriverManager without recreating stale dirs', () => {
+    const prevTmpDir = process.env.TMPDIR;
+    const prevTmp = process.env.TMP;
+    const prevTemp = process.env.TEMP;
+    const staleHarnessTmp =
+      '/tmp/antigravity-tmp/session-test/run-WPGJIV';
+    const deletedDir = path.join(
+      os.tmpdir(),
+      `lexharness-deleted-tmp-never-create-${Date.now()}`
+    );
+
+    const restoreEnv = () => {
+      if (prevTmpDir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = prevTmpDir;
+      if (prevTmp === undefined) delete process.env.TMP;
+      else process.env.TMP = prevTmp;
+      if (prevTemp === undefined) delete process.env.TEMP;
+      else process.env.TEMP = prevTemp;
+    };
+
+    try {
+      process.env.TMPDIR = staleHarnessTmp;
+      process.env.TMP = staleHarnessTmp;
+      process.env.TEMP = staleHarnessTmp;
+      const safeBase = CliAgentDriverManager.getSafeTmpBaseDir();
+      expect(safeBase).not.toContain('antigravity-tmp');
+      expect(fs.existsSync(safeBase)).toBe(true);
+      expect(fs.statSync(safeBase).isDirectory()).toBe(true);
+
+      const createdTmp = CliAgentDriverManager.createSafeTempDir(
+        'lexharness-codex-'
+      );
+      expect(fs.existsSync(createdTmp)).toBe(true);
+      fs.rmSync(createdTmp, { recursive: true, force: true });
+
+      const env = CliAgentDriverManager.getExtendedPathEnv();
+      expect(env.TMPDIR).toBe(safeBase);
+
+      // Non-matching deleted directory must fall back instead of being recreated
+      process.env.TMPDIR = deletedDir;
+      process.env.TMP = deletedDir;
+      process.env.TEMP = deletedDir;
+      const fallbackBase = CliAgentDriverManager.getSafeTmpBaseDir();
+      expect(fallbackBase).not.toBe(deletedDir);
+      expect(fs.existsSync(deletedDir)).toBe(false);
+    } finally {
+      restoreEnv();
+    }
+  });
+
+  it('preserves complete non-complaint motions verbatim and reports failed revision passes honestly', async () => {
+    const motionDraft = [
+      '### MOTION TO SUPPRESS EVIDENCE (VT. CONST. CH. I, ART. 11)',
+      '',
+      'NOW COMES Defendant Marcus Thorne and moves to suppress evidence seized after the exit order [STATE-BWC-0009].',
+      '',
+      '### ARGUMENT',
+      'Under State v. Sprague, 2003 VT 20, the trooper lacked objective articulable suspicion.',
+      '',
+      '### CONCLUSION',
+      'WHEREFORE, Defendant respectfully requests suppression of all seized evidence.',
+      '',
+      'Attached: Exhibit A',
+      'Respectfully submitted,',
+      'Counsel for Defendant',
+    ].join('\n');
+
+    const llmClient = new MultiLLMClient(db);
+    const matter = db.getMatter('matter-vt-state-v-thorne')!;
+    const docs = db.listDocuments('matter-vt-state-v-thorne');
+    const motionPrompt = 'Draft a Vermont criminal Motion to Suppress evidence under Article 11.';
+    expect(MultiLLMClient.isDraftCutOff(motionDraft, motionPrompt)).toBe(false);
+
+    // 1. Direct completeCutOffLegalDraft call preserves complete motion verbatim (including trailing lines) and never fabricates Cured claims
+    const preserved = llmClient.completeCutOffLegalDraft({
+      partialDraft: motionDraft,
+      userPrompt: motionPrompt,
+      matter,
+      docs,
+      isRevisionPass: true,
+      objectionsToCure: [
+        {
+          category: 'RECORD_MISMATCH',
+          location: 'Argument',
+          critique: 'Cite deposition page:line.',
+          requiredFix: 'Add Keller Dep. 18:4-21.',
+        },
+      ],
+    });
+    expect(preserved.draftText).toContain('Attached: Exhibit A');
+    expect(preserved.draftText).not.toContain('COMPLAINT FOR DAMAGES');
+    expect(preserved.draftText).not.toContain('COUNT I');
+    expect(preserved.draftText).not.toContain('PRAYER FOR RELIEF & JURY DEMAND');
+    expect(preserved.draftText).not.toContain('**Cured');
+    expect(preserved.draftText).toContain('Pending Review');
+    expect(preserved.proposedRedlineRationale).not.toMatch(/\bcured\b/i);
+
+    // 2. End-to-end LegalAgentLoop revision failure preserves initial motion and emits honest Revision Pass Notice
+    db.saveProviderCredential({ providerId: 'claude-cli', apiKey: 'sk-ant-test-pr33' });
+    db.saveProviderCredential({ providerId: 'agy-acp', apiKey: 'test-agy-pr33' });
+    db.saveProviderCredential({ providerId: 'codex-cli', apiKey: 'sk-openai-test-pr33' });
+
+    const origFetch = globalThis.fetch;
+    let anthropicCallCount = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const bodyStr = String(init?.body || '');
+      if (url.includes('anthropic')) {
+        anthropicCallCount++;
+        if (bodyStr.includes('MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE')) {
+          return new Response('Upstream 500 error', { status: 500 });
+        }
+        return new Response(
+          JSON.stringify({
+            content: [{ type: 'text', text: motionDraft }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      verdict: 'REVISE',
+                      severity: 'MEDIUM',
+                      objections: [
+                        {
+                          category: 'RECORD_MISMATCH',
+                          location: 'Argument',
+                          critique: 'Missing deposition citation.',
+                          requiredFix: 'Add Keller Dep. 18:4-21.',
+                        },
+                      ],
+                      dissentingConsiderations: 'Verify record pinpoints.',
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  verdict: 'APPROVE',
+                  severity: 'NONE',
+                  objections: [],
+                  dissentingConsiderations: 'Ok.',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    try {
+      const loop = new LegalAgentLoop(db);
+      const turn = await loop.runTurn({
+        matterId: matter.id,
+        userPrompt: motionPrompt,
+        overridePrimaryProvider: 'claude-cli',
+        overridePrimaryModel: 'claude-sonnet-5-5',
+        overrideReviewMode: 'multi_llm_default',
+      });
+
+      expect(anthropicCallCount).toBeGreaterThanOrEqual(2);
+      expect(turn.assistantMessage.content).toContain('MOTION TO SUPPRESS EVIDENCE');
+      expect(turn.assistantMessage.content).toContain('Attached: Exhibit A');
+      expect(turn.assistantMessage.content).toContain('Counsel for Defendant');
+      expect(turn.assistantMessage.content).not.toContain('### Model Call Error');
+      expect(turn.assistantMessage.content).not.toContain('COMPLAINT FOR DAMAGES');
+      expect(turn.assistantMessage.content).toContain('Revision Pass Notice');
+      expect(turn.assistantMessage.content).toContain('**Unresolved');
+      expect(turn.assistantMessage.content).not.toContain('**Cured');
+      expect(turn.assistantMessage.revisionRoundsCompleted).toBe(0);
+
+      const versions = db.listDocumentVersions(matter.id);
+      expect(
+        versions.some(
+          (v) =>
+            v.title.startsWith('Post-Adversarial Review Draft') &&
+            /\bcured\b/i.test(v.rationaleSummary)
+        )
+      ).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
