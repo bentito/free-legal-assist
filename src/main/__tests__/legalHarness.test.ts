@@ -2118,7 +2118,11 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
     const codexInj = client.buildCliMcpInjection('codex-cli');
     expect(codexInj.courtlistenerToken).toBe(testToken);
     expect(codexInj.codexConfigFlags?.join(' ')).toContain('COURTLISTENER_API_TOKEN');
+    expect(codexInj.codexConfigFlags?.join(' ')).toContain('env_vars=["COURTLISTENER_API_TOKEN"]');
+    expect(codexInj.codexConfigFlags?.join(' ')).not.toContain(testToken);
     expect(codexInj.codexConfigFlags?.join(' ')).toContain('sec-edgar');
+    expect(codexInj.codexConfigFlags?.join(' ')).not.toContain('Firm test@firm.org');
+    expect(codexInj.mcpEnvVars?.SEC_USER_AGENT).toBe('Firm test@firm.org');
 
     // Verify generateText forwards mcpInjection to CliAgentDriverManager.runCliTurn
     const prevTestLive = process.env.TEST_LIVE_CLI;
@@ -2157,5 +2161,610 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
         process.env.TEST_LIVE_CLI = prevTestLive;
       }
     }
+
+    // Verify runCliTurn for claude-cli writes --mcp-config to a temp file instead of passing raw JSON/token in argv
+    const resolveSpy = vi
+      .spyOn(CliAgentDriverManager, 'resolveBinaryPath')
+      .mockReturnValue('/usr/local/bin/claude');
+    let capturedArgs: string[] = [];
+    let capturedConfigContent = '';
+    let capturedConfigPath = '';
+    const spawnSpy = vi
+      .spyOn(
+        CliAgentDriverManager as unknown as {
+          spawnWithStdin: (
+            cmd: string,
+            args: string[],
+            stdin: string,
+            env: NodeJS.ProcessEnv
+          ) => Promise<string>;
+        },
+        'spawnWithStdin'
+      )
+      .mockImplementation(async (_cmd, args, _stdin, env) => {
+        capturedArgs = args;
+        expect(env.COURTLISTENER_API_TOKEN).toBe(testToken);
+        const idx = args.indexOf('--mcp-config');
+        if (idx >= 0 && args[idx + 1]) {
+          capturedConfigPath = args[idx + 1];
+          if (fs.existsSync(capturedConfigPath)) {
+            capturedConfigContent = fs.readFileSync(capturedConfigPath, 'utf8');
+          }
+        }
+        return 'ok';
+      });
+    try {
+      await CliAgentDriverManager.runCliTurn({
+        providerId: 'claude-cli',
+        model: 'claude-sonnet-5-5',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        mcpInjection: claudeInj,
+      });
+      expect(capturedArgs.join(' ')).not.toContain(testToken);
+      expect(capturedConfigPath).toContain('mcp-config.json');
+      expect(capturedConfigContent).toContain(testToken);
+      // Temp file cleaned up after turn finishes
+      expect(fs.existsSync(capturedConfigPath)).toBe(false);
+    } finally {
+      resolveSpy.mockRestore();
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('prevents false-positive MISQUOTED on witness/sibling quotes while still catching real opinion misquotes (PR #35 regression)', async () => {
+    const draft = [
+      'Under *State v. Sprague*, 2003 VT 20, the exit order was unlawful because Trooper Keller told Corporal Davis "He handed me clean paperwork and no odor from the window, zero indicators of DUI".',
+      'Unlike *Pennsylvania v. Mimms*, 434 U.S. 106, *State v. Bauder*, 2007 VT 16, held that "actual exigent circumstances are required to search a closed container".',
+      'Finally, *State v. Oakes*, 157 Vt. 171 (1991), held that "police officers enjoy a sweeping good-faith exception for all warrantless searches".',
+    ].join('\n');
+
+    const extracted = extractCitationsFromDraft(draft);
+    const sprague = extracted.find((c) => c.normalizedCitation === '2003 VT 20');
+    const mimms = extracted.find((c) => c.normalizedCitation === '434 U.S. 106');
+    const bauder = extracted.find((c) => c.normalizedCitation === '2007 VT 16');
+    const oakes = extracted.find((c) => c.normalizedCitation === '157 Vt. 171');
+
+    // Witness/BWC quote must NOT be attributed to Sprague
+    expect(sprague?.draftQuotes).toEqual([]);
+    // Quote belongs to Bauder (closer), NOT Mimms
+    expect(mimms?.draftQuotes).toEqual([]);
+    expect(bauder?.draftQuotes).toContain(
+      'actual exigent circumstances are required to search a closed container'
+    );
+    // Fabricated quote attributed to Oakes IS captured
+    expect(oakes?.draftQuotes).toContain(
+      'police officers enjoy a sweeping good-faith exception for all warrantless searches'
+    );
+  });
+
+  it('blocks local-corpus false positives: fabricated reporter with real case name stays NOT_FOUND and fake local quotes are flagged MISQUOTED (PR #35 regression)', async () => {
+    db.saveCourtListenerToken('cl_local_antifake');
+    const mock404 = vi.fn(async () =>
+      new Response(
+        JSON.stringify([{ citation: '999 U.S. 999', status: 404, clusters: [] }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    ) as unknown as typeof fetch;
+
+    const verifier = new CitationVerifier(db, { fetchImpl: mock404 });
+    const fakeReporterRes = await verifier.verifyDraftCitations(
+      'matter-vt-state-v-thorne',
+      'Counsel relies on *State v. Sprague*, 999 U.S. 999 (2024), for exit orders.'
+    );
+    const fabricated = fakeReporterRes.entries.find((e) => e.normalizedCitation === '999 U.S. 999');
+    expect(fabricated?.existenceStatus).toBe('NOT_FOUND');
+    expect(fabricated?.localSourceBates).toBeUndefined();
+
+    // Offline local corpus quote verification: fake quote -> NOT_FOUND_IN_OPINION / MISQUOTED, real quote -> LOCAL_CORPUS
+    db.saveCourtListenerToken('');
+    const offlineVerifier = new CitationVerifier(db);
+    const localQuoteDraft = [
+      'Under *State v. Sprague*, 2003 VT 20, the Court held that "completely fabricated quote never appearing in Vermont compendium text".',
+      'By contrast, *State v. Oakes*, 157 Vt. 171 (1991), held that "rejects the federal United States v. Leon good-faith exception to the exclusionary rule".',
+    ].join('\n');
+    const localQuoteRes = await offlineVerifier.verifyDraftCitations(
+      'matter-vt-state-v-thorne',
+      localQuoteDraft
+    );
+    const spragueFakeQuote = localQuoteRes.entries.find((e) => e.normalizedCitation === '2003 VT 20');
+    expect(spragueFakeQuote?.existenceStatus).toBe('VERIFIED_LOCAL_CORPUS');
+    expect(spragueFakeQuote?.quoteMatchLocation).toBe('NOT_FOUND_IN_OPINION');
+    expect(spragueFakeQuote?.holdingMatch).toBe('MISQUOTED');
+
+    const oakesRealQuote = localQuoteRes.entries.find((e) => e.normalizedCitation === '157 Vt. 171');
+    expect(oakesRealQuote?.existenceStatus).toBe('VERIFIED_LOCAL_CORPUS');
+    expect(oakesRealQuote?.quoteMatchLocation).toBe('LOCAL_CORPUS');
+    expect(oakesRealQuote?.holdingMatch).toBe('UNVERIFIED');
+  });
+
+  it('fetches opinions for disambiguated 300 matches and >3 citations, and blocks LLM SUPPORTS_HOLDING when AMBIGUOUS or opinion text is missing (PR #35 regression)', async () => {
+    db.saveCourtListenerToken('cl_300_and_budget');
+    const mockFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/rest/v4/citation-lookup/')) {
+        return new Response(
+          JSON.stringify([
+            {
+              citation: '100 U.S. 1',
+              status: 300,
+              clusters: [
+                { id: 1001, case_name: 'Unrelated v. Party', date_filed: '1880-01-01', absolute_url: '/opinion/1001/' },
+                { id: 1002, case_name: 'Target v. State', date_filed: '1880-02-02', absolute_url: '/opinion/1002/' },
+              ],
+            },
+            {
+              citation: '200 U.S. 2',
+              status: 300,
+              clusters: [
+                { id: 2001, case_name: 'Alpha v. Gamma', date_filed: '1905-01-01', absolute_url: '/opinion/2001/' },
+                { id: 2002, case_name: 'Delta v. Epsilon', date_filed: '1905-03-03', absolute_url: '/opinion/2002/' },
+              ],
+            },
+            {
+              citation: '300 U.S. 3',
+              status: 200,
+              clusters: [{ id: 3001, case_name: 'NoText v. Agency', date_filed: '1937-01-01', absolute_url: '/opinion/3001/' }],
+            },
+            {
+              citation: '301 U.S. 10',
+              status: 200,
+              clusters: [{ id: 3010, case_name: 'CaseFour v. State', date_filed: '1938-01-01', absolute_url: '/opinion/3010/' }],
+            },
+            {
+              citation: '302 U.S. 20',
+              status: 200,
+              clusters: [{ id: 3020, case_name: 'CaseFive v. State', date_filed: '1939-01-01', absolute_url: '/opinion/3020/' }],
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/rest/v4/opinions/?cluster=1002')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { id: 10021, type: '020lead', plain_text: 'The majority upholds the statutory notice period.' },
+              { id: 10022, type: '040dissent', author_str: 'Harlan', plain_text: 'I dissent because the statutory notice period is unconstitutional.' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/rest/v4/opinions/?cluster=3001')) {
+        return new Response('{}', { status: 500 });
+      }
+      if (url.includes('/api/rest/v4/opinions/?cluster=3010') || url.includes('/api/rest/v4/opinions/?cluster=3020')) {
+        return new Response(
+          JSON.stringify({
+            results: [{ id: 99, type: '020lead', plain_text: 'Majority opinion establishing standing requirements.' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/rest/v4/clusters/')) {
+        return new Response(
+          JSON.stringify({ syllabus: 'Cluster syllabus metadata.' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const verifier = new CitationVerifier(db, { fetchImpl: mockFetch });
+    const draft = [
+      'In *Target v. State*, 100 U.S. 1, the court held that "the statutory notice period is unconstitutional".',
+      'See 200 U.S. 2 (no case name to disambiguate).',
+      'See *NoText v. Agency*, 300 U.S. 3, *CaseFour v. State*, 301 U.S. 10, and *CaseFive v. State*, 302 U.S. 20.',
+    ].join('\n');
+
+    const res = await verifier.verifyDraftCitations('matter-vt-state-v-thorne', draft);
+
+    // 1. Disambiguated 300 actually fetched opinion text and caught the dissent!
+    const disamb = res.entries.find((e) => e.normalizedCitation === '100 U.S. 1');
+    expect(disamb?.existenceStatus).toBe('VERIFIED');
+    expect(disamb?.hasFullOpinionText).toBe(true);
+    expect(disamb?.holdingMatch).toBe('DISSENT_OR_CONCURRENCE_ONLY');
+    expect(disamb?.matchedOpinionAuthor).toBe('Harlan');
+
+    // 2. Citations #4 and #5 still fetched full opinion text despite /clusters/ enrichment calls
+    expect(res.entries.find((e) => e.normalizedCitation === '301 U.S. 10')?.hasFullOpinionText).toBe(true);
+    expect(res.entries.find((e) => e.normalizedCitation === '302 U.S. 20')?.hasFullOpinionText).toBe(true);
+
+    // 3. Undisambiguated 300 (AMBIGUOUS) and 500-opinion-failure (hasFullOpinionText: false) cannot be approved by LLM memory
+    const ambig = res.entries.find((e) => e.normalizedCitation === '200 U.S. 2')!;
+    const noText = res.entries.find((e) => e.normalizedCitation === '300 U.S. 3')!;
+    expect(ambig.existenceStatus).toBe('AMBIGUOUS');
+    expect(noText.existenceStatus).toBe('VERIFIED');
+    expect(noText.hasFullOpinionText).toBe(false);
+
+    const hallucinatingLlm = {
+      hasLiveCredentials: () => true,
+      generateText: vi.fn(async () => ({
+        text: JSON.stringify({
+          verdict: 'APPROVE',
+          severity: 'NONE',
+          objections: [],
+          dissentingConsiderations: '',
+          citationAssessments: [
+            { citationId: ambig.id, holdingMatch: 'SUPPORTS_HOLDING', rationale: 'Guessed from memory' },
+            { citationId: noText.id, holdingMatch: 'SUPPORTS_HOLDING', rationale: 'Guessed without opinion text' },
+          ],
+        }),
+        usedLiveApi: true,
+        providerUsed: 'claude-cli',
+        modelUsed: 'claude-sonnet-5-5',
+      })),
+    } as unknown as MultiLLMClient;
+
+    const matter = db.getMatter('matter-vt-state-v-thorne')!;
+    const coord = new AdversarialCoordinator(hallucinatingLlm);
+    const gate = await coord.runAdversarialGate({
+      messageId: 'msg-ambig-notext',
+      round: 1,
+      userPrompt: 'Review draft',
+      candidateDraft: draft,
+      toolCalls: [],
+      matter,
+      assembledPrompts: PromptAssembler.assembleForMatter(db.getSystemPromptSettings(), matter),
+      config: { ...db.getAdversarialConfig(), mode: 'single_critic' },
+      citationDossier: res.dossier,
+      citationAudit: res.entries,
+    });
+    expect(gate.updatedCitationAudit.find((e) => e.id === ambig.id)?.holdingMatch).toBe('UNVERIFIED');
+    expect(gate.updatedCitationAudit.find((e) => e.id === noText.id)?.holdingMatch).toBe('UNVERIFIED');
+  });
+
+  it('re-audits revised and newly introduced citations after revision pass and surfaces post-revision hallucinations (PR #35 regression)', async () => {
+    db.saveCourtListenerToken('cl_postrev_test');
+    const mockClFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/rest/v4/citation-lookup/')) {
+        return new Response(
+          JSON.stringify([
+            {
+              citation: '434 U.S. 106',
+              status: 200,
+              clusters: [
+                {
+                  id: 109752,
+                  case_name: 'Pennsylvania v. Mimms',
+                  date_filed: '1977-12-05',
+                  absolute_url: '/opinion/109752/',
+                  sub_opinions: [{ id: 1, type: '020lead', plain_text: 'Exit orders are reasonable under the Fourth Amendment.' }],
+                },
+              ],
+            },
+            {
+              citation: '2007 VT 16',
+              status: 200,
+              clusters: [
+                {
+                  id: 200716,
+                  case_name: 'State v. Bauder',
+                  date_filed: '2007-03-01',
+                  absolute_url: '/opinion/200716/',
+                  sub_opinions: [{ id: 2, type: '020lead', plain_text: 'Article 11 requires both probable cause and actual exigent circumstances before a warrantless vehicle search.' }],
+                },
+              ],
+            },
+            {
+              citation: '998 U.S. 888',
+              status: 404,
+              clusters: [],
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const verifier = new CitationVerifier(db, { fetchImpl: mockClFetch });
+
+    // Scenario A: Revision introduces a new verified authority (2007 VT 16) -> round-2 auditor scores SUPPORTS_HOLDING
+    let callCount = 0;
+    const mockLlmCleanRev = {
+      hasLiveCredentials: () => true,
+      generateText: vi.fn(async (req: { userPrompt: string }) => {
+        callCount++;
+        if (req.userPrompt.includes('PRIMARY MODEL CANDIDATE OUTPUT (ROUND 1)')) {
+          return {
+            text: JSON.stringify({
+              verdict: 'REVISE',
+              severity: 'CRITICAL',
+              objections: [
+                {
+                  category: 'PROMPT_NONCOMPLIANCE',
+                  location: 'Exit Order',
+                  critique: 'Replace Mimms with State v. Bauder, 2007 VT 16.',
+                  requiredFix: 'Cite State v. Bauder, 2007 VT 16 for Article 11 exigency.',
+                },
+              ],
+              dissentingConsiderations: '',
+              citationAssessments: [
+                { citationId: 'cit-1', holdingMatch: 'OVERSTATED_OR_DISTINGUISHABLE', rationale: 'Federal standard only.' },
+              ],
+            }),
+            usedLiveApi: true,
+            providerUsed: 'claude-cli',
+            modelUsed: 'claude-sonnet-5-5',
+          };
+        }
+        if (req.userPrompt.includes('PRIMARY MODEL CANDIDATE OUTPUT (ROUND 2)')) {
+          return {
+            text: JSON.stringify({
+              verdict: 'APPROVE',
+              severity: 'NONE',
+              objections: [],
+              dissentingConsiderations: 'Revised citation verified.',
+              citationAssessments: [
+                { citationId: 'cit-1', holdingMatch: 'SUPPORTS_HOLDING', matchedOpinionRole: 'MAJORITY_OR_LEAD', rationale: 'Bauder majority requires probable cause and exigency.' },
+              ],
+            }),
+            usedLiveApi: true,
+            providerUsed: 'claude-cli',
+            modelUsed: 'claude-sonnet-5-5',
+          };
+        }
+        if (req.userPrompt.includes('MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE')) {
+          return {
+            text: 'Under *State v. Bauder*, 2007 VT 16, Article 11 requires both probable cause and actual exigent circumstances before searching a closed console.',
+            usedLiveApi: true,
+            providerUsed: 'claude-cli',
+            modelUsed: 'claude-sonnet-5-5',
+          };
+        }
+        return {
+          text: 'Under *Pennsylvania v. Mimms*, 434 U.S. 106, exit orders are permitted.',
+          usedLiveApi: true,
+          providerUsed: 'claude-cli',
+          modelUsed: 'claude-sonnet-5-5',
+        };
+      }),
+    } as unknown as MultiLLMClient;
+
+    const loopClean = new LegalAgentLoop(db, { citationVerifier: verifier, llmClient: mockLlmCleanRev });
+    const cleanRes = await loopClean.runTurn({
+      matterId: 'matter-vt-state-v-thorne',
+      userPrompt: 'Draft a motion to suppress the vehicle console search.',
+      overrideReviewMode: 'single_critic',
+    });
+
+    const bauderAudit = cleanRes.assistantMessage.citationAudit?.find(
+      (c) => c.normalizedCitation === '2007 VT 16'
+    );
+    expect(bauderAudit?.existenceStatus).toBe('VERIFIED');
+    expect(bauderAudit?.holdingMatch).toBe('SUPPORTS_HOLDING');
+    expect(bauderAudit?.holdingRationale).toContain('Bauder majority');
+    expect(cleanRes.assistantMessage.toolCalls.some((tc) => tc.args?.mode === 'post_revision')).toBe(true);
+    expect(callCount).toBeGreaterThanOrEqual(4);
+
+    // Scenario B: Revision hallucinates a brand-new 404 citation (998 U.S. 888) -> round-2 auditor surfaces objection and marks revision uncured
+    const mockLlmBadRev = {
+      hasLiveCredentials: () => true,
+      generateText: vi.fn(async (req: { userPrompt: string }) => {
+        if (req.userPrompt.includes('PRIMARY MODEL CANDIDATE OUTPUT (ROUND 1)')) {
+          return {
+            text: JSON.stringify({
+              verdict: 'REVISE',
+              severity: 'CRITICAL',
+              objections: [{ category: 'DRAFTING_RISK', location: 'Sec 1', critique: 'Revise authority.', requiredFix: 'Update.' }],
+              dissentingConsiderations: '',
+              citationAssessments: [],
+            }),
+            usedLiveApi: true,
+            providerUsed: 'claude-cli',
+            modelUsed: 'claude-sonnet-5-5',
+          };
+        }
+        if (req.userPrompt.includes('PRIMARY MODEL CANDIDATE OUTPUT (ROUND 2)')) {
+          return {
+            text: JSON.stringify({
+              verdict: 'APPROVE',
+              severity: 'NONE',
+              objections: [],
+              dissentingConsiderations: '',
+              citationAssessments: [],
+            }),
+            usedLiveApi: true,
+            providerUsed: 'claude-cli',
+            modelUsed: 'claude-sonnet-5-5',
+          };
+        }
+        if (req.userPrompt.includes('MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE')) {
+          return {
+            text: 'Under *Hallucinated v. Case*, 998 U.S. 888 (2025), all searches are void.',
+            usedLiveApi: true,
+            providerUsed: 'claude-cli',
+            modelUsed: 'claude-sonnet-5-5',
+          };
+        }
+        return {
+          text: 'Under *Pennsylvania v. Mimms*, 434 U.S. 106, exit orders are permitted.',
+          usedLiveApi: true,
+          providerUsed: 'claude-cli',
+          modelUsed: 'claude-sonnet-5-5',
+        };
+      }),
+    } as unknown as MultiLLMClient;
+
+    const loopBad = new LegalAgentLoop(db, { citationVerifier: verifier, llmClient: mockLlmBadRev });
+    const badRes = await loopBad.runTurn({
+      matterId: 'matter-vt-state-v-thorne',
+      userPrompt: 'Draft a motion to suppress the vehicle console search.',
+      overrideReviewMode: 'single_critic',
+    });
+
+    expect(badRes.assistantMessage.citationAudit?.some((c) => c.normalizedCitation === '998 U.S. 888' && c.existenceStatus === 'NOT_FOUND')).toBe(true);
+    expect(badRes.assistantMessage.adversarialReviews.some((r) => r.round === 2 && r.objections.some((o) => o.category === 'UNVERIFIED_CITATION'))).toBe(true);
+    expect(badRes.assistantMessage.revisionRoundsCompleted).toBe(0);
+  });
+
+  it('covers empty-response ERROR, SKIPPED unauthenticated critic, omitted citationAssessments, simulator zero-overlap honesty, and live retryMessageReview (PR #35 regression)', async () => {
+    const matter = db.getMatter('matter-vt-state-v-thorne')!;
+    const assembled = PromptAssembler.assembleForMatter(db.getSystemPromptSettings(), matter);
+    const sampleEntry = {
+      id: 'cit-1',
+      rawCitation: '434 U.S. 106',
+      normalizedCitation: '434 U.S. 106',
+      citationKind: 'CASE' as const,
+      draftProposition: 'Taxes on interstate maritime tariffs are governed by admiralty doctrine.',
+      existenceStatus: 'VERIFIED' as const,
+      existenceDetail: 'Verified on CourtListener.',
+      hasFullOpinionText: true,
+      holdingMatch: 'UNVERIFIED' as const,
+      matchedOpinionRole: 'MAJORITY_OR_LEAD' as const,
+      holdingRationale: 'Opinion retrieved; pending Citation Auditor holding-alignment scoring.',
+      supportingExcerpt: 'The order to get out of the car during a routine traffic stop was reasonable under the Fourth Amendment.',
+      verifiedAt: new Date().toISOString(),
+    };
+
+    // 1. Empty response -> ERROR
+    const emptyLlm = {
+      hasLiveCredentials: () => true,
+      generateText: vi.fn(async () => ({
+        text: '   ',
+        usedLiveApi: true,
+        providerUsed: 'claude-cli',
+        modelUsed: 'claude-sonnet-5-5',
+      })),
+    } as unknown as MultiLLMClient;
+    const emptyGate = await new AdversarialCoordinator(emptyLlm).runAdversarialGate({
+      messageId: 'msg-empty',
+      round: 1,
+      userPrompt: 'Draft motion',
+      candidateDraft: 'Draft',
+      toolCalls: [],
+      matter,
+      assembledPrompts: assembled,
+      config: { ...db.getAdversarialConfig(), mode: 'single_critic' },
+      citationAudit: [sampleEntry],
+    });
+    expect(emptyGate.hasReviewerError).toBe(true);
+    expect(emptyGate.reviews[0].status).toBe('ERROR');
+    expect(emptyGate.reviews[0].verdict).toBe('ERROR');
+    expect(emptyGate.updatedCitationAudit[0].holdingMatch).toBe('UNVERIFIED');
+
+    // 2. Unauthenticated non-simulator provider -> SKIPPED (fail closed)
+    const unauthLlm = {
+      hasLiveCredentials: () => false,
+    } as unknown as MultiLLMClient;
+    const skippedGate = await new AdversarialCoordinator(unauthLlm).runAdversarialGate({
+      messageId: 'msg-skip',
+      round: 1,
+      userPrompt: 'Draft motion',
+      candidateDraft: 'Draft',
+      toolCalls: [],
+      matter,
+      assembledPrompts: assembled,
+      config: {
+        ...db.getAdversarialConfig(),
+        mode: 'single_critic',
+        citationAuditorProvider: 'claude-cli',
+      },
+      citationAudit: [sampleEntry],
+      enforceCredentialSkip: true,
+    });
+    expect(skippedGate.hasReviewerError).toBe(true);
+    expect(skippedGate.reviews[0].status).toBe('SKIPPED');
+    expect(skippedGate.reviews[0].verdict).toBe('SKIPPED');
+    expect(skippedGate.updatedCitationAudit[0].holdingMatch).toBe('UNVERIFIED');
+
+    // 3. Live critic omits citationAssessments -> rationale updated honestly (not stuck on "pending")
+    const omitAssessLlm = {
+      hasLiveCredentials: () => true,
+      generateText: vi.fn(async () => ({
+        text: JSON.stringify({
+          verdict: 'APPROVE',
+          severity: 'NONE',
+          objections: [],
+          dissentingConsiderations: 'Ok',
+        }),
+        usedLiveApi: true,
+        providerUsed: 'claude-cli',
+        modelUsed: 'claude-sonnet-5-5',
+      })),
+    } as unknown as MultiLLMClient;
+    const omitGate = await new AdversarialCoordinator(omitAssessLlm).runAdversarialGate({
+      messageId: 'msg-omit',
+      round: 1,
+      userPrompt: 'Draft motion',
+      candidateDraft: 'Draft',
+      toolCalls: [],
+      matter,
+      assembledPrompts: assembled,
+      config: { ...db.getAdversarialConfig(), mode: 'single_critic' },
+      citationAudit: [sampleEntry],
+    });
+    expect(omitGate.updatedCitationAudit[0].holdingMatch).toBe('UNVERIFIED');
+    expect(omitGate.updatedCitationAudit[0].holdingRationale).not.toMatch(/pending Citation Auditor/i);
+
+    // 4. Built-in legal-simulator does NOT blindly mark zero-overlap excerpts as SUPPORTS_HOLDING
+    const simGate = await new AdversarialCoordinator(unauthLlm).runAdversarialGate({
+      messageId: 'msg-sim-zero',
+      round: 1,
+      userPrompt: 'Draft motion',
+      candidateDraft: 'Draft',
+      toolCalls: [],
+      matter,
+      assembledPrompts: assembled,
+      config: {
+        ...db.getAdversarialConfig(),
+        mode: 'single_critic',
+        citationAuditorProvider: 'legal-simulator',
+      },
+      citationAudit: [sampleEntry],
+    });
+    expect(simGate.updatedCitationAudit[0].holdingMatch).toBe('UNVERIFIED');
+
+    // 5. retryMessageReview with live mocked critic recovers ERROR -> COMPLETED with real citationAssessments, and rejects wrong matterId
+    db.insertMessage({
+      id: 'msg-live-retry',
+      matterId: matter.id,
+      role: 'assistant',
+      content: 'Under *State v. Sprague*, 2003 VT 20, Article 11 prohibits routine exit orders without reasonable suspicion.',
+      toolCalls: [],
+      adversarialReviews: emptyGate.reviews,
+      createdAt: new Date().toISOString(),
+    });
+    const liveRetryLlm = {
+      hasLiveCredentials: () => true,
+      generateText: vi.fn(async () => ({
+        text: JSON.stringify({
+          verdict: 'APPROVE',
+          severity: 'NONE',
+          objections: [],
+          dissentingConsiderations: 'Live retry verified.',
+          citationAssessments: [
+            {
+              citationId: 'cit-1',
+              holdingMatch: 'SUPPORTS_HOLDING',
+              matchedOpinionRole: 'LOCAL_CORPUS',
+              rationale: 'Matches State v. Sprague holding in AUTH-VT-0001.',
+            },
+          ],
+        }),
+        usedLiveApi: true,
+        providerUsed: 'claude-cli',
+        modelUsed: 'claude-sonnet-5-5',
+      })),
+    } as unknown as MultiLLMClient;
+
+    const retryLoop = new LegalAgentLoop(db, { llmClient: liveRetryLlm });
+    await expect(
+      retryLoop.retryMessageReview({
+        matterId: 'matter-apex-meridian',
+        messageId: 'msg-live-retry',
+      })
+    ).rejects.toThrow(/not found/i);
+
+    const recovered = await retryLoop.retryMessageReview({
+      matterId: matter.id,
+      messageId: 'msg-live-retry',
+    });
+    expect(recovered.adversarialReviews.every((r) => r.status === 'COMPLETED')).toBe(true);
+    expect(recovered.citationAudit?.[0]?.holdingMatch).toBe('SUPPORTS_HOLDING');
+    expect(recovered.citationAudit?.[0]?.holdingRationale).toContain('AUTH-VT-0001');
   });
 });

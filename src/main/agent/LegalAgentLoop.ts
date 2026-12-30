@@ -101,6 +101,36 @@ export class LegalAgentLoop {
     };
   }
 
+  private rehydrateCitationAuditEntries(
+    entries: CitationAuditEntry[],
+    vault: Parameters<LocalPrivacyModelRouter['rehydrate']>[1]
+  ): CitationAuditEntry[] {
+    return entries.map((entry) => ({
+      ...entry,
+      draftCaseName: entry.draftCaseName
+        ? this.privacyRouter.rehydrate(entry.draftCaseName, vault)
+        : undefined,
+      draftProposition: this.privacyRouter.rehydrate(
+        entry.draftProposition || '',
+        vault
+      ),
+      draftQuotes: entry.draftQuotes
+        ? entry.draftQuotes.map((q) => this.privacyRouter.rehydrate(q, vault))
+        : undefined,
+      existenceDetail: this.privacyRouter.rehydrate(
+        entry.existenceDetail || '',
+        vault
+      ),
+      holdingRationale: this.privacyRouter.rehydrate(
+        entry.holdingRationale || '',
+        vault
+      ),
+      supportingExcerpt: entry.supportingExcerpt
+        ? this.privacyRouter.rehydrate(entry.supportingExcerpt, vault)
+        : undefined,
+    }));
+  }
+
   private scrubToolArgs(
     args: Record<string, unknown>,
     scrubString: (val: string) => string
@@ -842,8 +872,9 @@ export class LegalAgentLoop {
       }
     }
 
-    // 6.5 Re-verify citations after automated revision so the stored scorecard matches the final draft
+    // 6.5 Re-verify citations after automated revision and audit any revised or newly added citations
     if (revisionRoundsCompleted > 0 && candidateDraft.trim().length > 0) {
+      const postRevVerifyStart = Date.now();
       const priorByKey = new Map(
         finalCitationAudit.map((c) => [c.normalizedCitation.toLowerCase(), c])
       );
@@ -853,7 +884,24 @@ export class LegalAgentLoop {
         safeFinalDraft,
         docs
       );
-      finalCitationAudit = postRevVerify.entries.map((entry) => {
+
+      const postRevToolCall: ToolCallRecord = {
+        id: `tc-cit-postrev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        toolName: 'verify_citation_lookup',
+        args: {
+          mode: 'post_revision',
+          extractedCount: postRevVerify.entries.length,
+          usedLiveCourtListener: postRevVerify.usedLiveCourtListener,
+        },
+        resultSummary: `Post-revision: ${postRevVerify.summary}`,
+        rawOutput: postRevVerify.rawOutput,
+        durationMs: Math.max(12, Date.now() - postRevVerifyStart),
+        status: 'completed',
+      };
+      toolCalls.push(postRevToolCall);
+
+      const carriedOverIds = new Set<string>();
+      const mergedPostRevAudit = postRevVerify.entries.map((entry) => {
         const prior = priorByKey.get(entry.normalizedCitation.toLowerCase());
         if (
           prior &&
@@ -863,6 +911,7 @@ export class LegalAgentLoop {
           prior.draftProposition === entry.draftProposition &&
           JSON.stringify(prior.draftQuotes || []) === JSON.stringify(entry.draftQuotes || [])
         ) {
+          carriedOverIds.add(entry.id);
           return {
             ...entry,
             holdingMatch: prior.holdingMatch,
@@ -874,28 +923,129 @@ export class LegalAgentLoop {
         }
         return entry;
       });
+
+      const needsPostRevAudit =
+        advConfig.mode !== 'direct_bypass' &&
+        !isInformational &&
+        mergedPostRevAudit.some(
+          (entry) =>
+            !carriedOverIds.has(entry.id) &&
+            (entry.existenceStatus === 'NOT_FOUND' ||
+              Boolean(entry.caseNameMismatch) ||
+              entry.holdingMatch === 'DISSENT_OR_CONCURRENCE_ONLY' ||
+              entry.holdingMatch === 'MISQUOTED' ||
+              (entry.holdingMatch === 'UNVERIFIED' &&
+                entry.hasFullOpinionText !== false &&
+                (entry.existenceStatus === 'VERIFIED' ||
+                  entry.existenceStatus === 'VERIFIED_LOCAL_CORPUS')))
+        );
+
+      if (needsPostRevAudit) {
+        emit({
+          phase: 'adversarial_review',
+          statusText:
+            'Re-auditing revised and newly added citations for holding alignment...',
+        });
+        const scrubbedPostRevDossier = postRevVerify.dossier
+          ? vault.scrub(postRevVerify.dossier).scrubbedText
+          : '';
+        const scrubbedPostRevTools: ToolCallRecord[] = toolCalls.map((tc) => ({
+          ...tc,
+          args: this.scrubToolArgs(
+            tc.args || {},
+            (val) => vault.scrub(val).scrubbedText
+          ),
+          rawOutput: vault.scrub(tc.rawOutput || '').scrubbedText,
+        }));
+        vault.assertNoLeaks([
+          scrubbedAssembled.citationAuditorSystemPrompt,
+          scrubbedPrompt,
+          safeFinalDraft,
+          ...(scrubbedPostRevDossier ? [scrubbedPostRevDossier] : []),
+          ...scrubbedPostRevTools.map(
+            (tc) => `${JSON.stringify(tc.args)}\n${tc.rawOutput}`
+          ),
+        ]);
+
+        const postRevGate = await this.adversarialCoordinator.runAdversarialGate({
+          messageId: assistantMessageId,
+          round: 2,
+          userPrompt: scrubbedPrompt,
+          candidateDraft: safeFinalDraft,
+          toolCalls: scrubbedPostRevTools,
+          matter,
+          assembledPrompts: scrubbedAssembled,
+          config: { ...advConfig, mode: 'single_critic' },
+          citationDossier: scrubbedPostRevDossier,
+          citationAudit: mergedPostRevAudit,
+        });
+
+        const mergedById = new Map(mergedPostRevAudit.map((e) => [e.id, e]));
+        finalCitationAudit = postRevGate.updatedCitationAudit.map((entry) => {
+          const carried = carriedOverIds.has(entry.id)
+            ? mergedById.get(entry.id)
+            : undefined;
+          if (carried && entry.holdingMatch === 'UNVERIFIED') {
+            return carried;
+          }
+          return entry;
+        });
+
+        if (postRevGate.hasReviewerError || postRevGate.combinedObjections.length > 0) {
+          const postRevReviews: AdversarialReviewRecord[] = postRevGate.reviews.map(
+            (rev) => ({
+              ...rev,
+              errorMessage: rev.errorMessage
+                ? this.privacyRouter.rehydrate(rev.errorMessage, vault)
+                : undefined,
+              dissentingConsiderations: this.privacyRouter.rehydrate(
+                rev.dissentingConsiderations || '',
+                vault
+              ),
+              objections: (rev.objections || []).map((obj) => ({
+                ...obj,
+                location: this.privacyRouter.rehydrate(obj.location || '', vault),
+                critique: this.privacyRouter.rehydrate(obj.critique || '', vault),
+                requiredFix: this.privacyRouter.rehydrate(
+                  obj.requiredFix || '',
+                  vault
+                ),
+              })),
+            })
+          );
+          allReviews.push(...postRevReviews);
+          // Mark revision as uncured when post-revision audit surfaced new unresolved objections
+          if (postRevGate.combinedObjections.length > 0) {
+            revisionRoundsCompleted = 0;
+          }
+        }
+      } else {
+        finalCitationAudit = mergedPostRevAudit;
+      }
+    }
+
+    if ((!shouldRunReview || isInformational) && finalCitationAudit.length > 0) {
+      finalCitationAudit = finalCitationAudit.map((entry) =>
+        entry.holdingMatch === 'UNVERIFIED' &&
+        /pending Citation Auditor/i.test(entry.holdingRationale)
+          ? {
+              ...entry,
+              holdingRationale:
+                'Authority text retrieved; automated Citation Auditor holding review did not run in this mode.',
+            }
+          : entry
+      );
     }
 
     // 7. Inbound Re-Hydration: Restore pseudonym tokens locally before presenting to attorney
     candidateDraft = this.privacyRouter.rehydrate(candidateDraft, vault);
-    const finalInitialDraft = revisionRoundsCompleted > 0
-      ? this.privacyRouter.rehydrate(initialDraftBeforeReview, vault)
-      : undefined;
-    const rehydratedCitationAudit: CitationAuditEntry[] = finalCitationAudit.map(
-      (entry) => ({
-        ...entry,
-        draftProposition: this.privacyRouter.rehydrate(
-          entry.draftProposition || '',
-          vault
-        ),
-        holdingRationale: this.privacyRouter.rehydrate(
-          entry.holdingRationale || '',
-          vault
-        ),
-        supportingExcerpt: entry.supportingExcerpt
-          ? this.privacyRouter.rehydrate(entry.supportingExcerpt, vault)
-          : undefined,
-      })
+    const finalInitialDraft =
+      initialDraftBeforeReview !== candidateDraft
+        ? this.privacyRouter.rehydrate(initialDraftBeforeReview, vault)
+        : undefined;
+    const rehydratedCitationAudit = this.rehydrateCitationAuditEntries(
+      finalCitationAudit,
+      vault
     );
 
     // Ensure formal work product drafts always record a redline version even when critics approve in Round 1 or in direct_bypass mode
@@ -980,8 +1130,8 @@ export class LegalAgentLoop {
       throw new Error(`Matter not found: ${matterId}`);
     }
     const targetMsg = this.db.getMessage(messageId);
-    if (!targetMsg || targetMsg.role !== 'assistant') {
-      throw new Error(`Assistant message not found: ${messageId}`);
+    if (!targetMsg || targetMsg.role !== 'assistant' || targetMsg.matterId !== matterId) {
+      throw new Error(`Assistant message not found in matter ${matterId}: ${messageId}`);
     }
 
     const threadMessages = this.db.listMessages(matterId, targetMsg.issueId);
@@ -1131,21 +1281,10 @@ export class LegalAgentLoop {
       })
     );
 
-    const rehydratedCitationAudit: CitationAuditEntry[] =
-      gateResult.updatedCitationAudit.map((entry) => ({
-        ...entry,
-        draftProposition: this.privacyRouter.rehydrate(
-          entry.draftProposition || '',
-          vault
-        ),
-        holdingRationale: this.privacyRouter.rehydrate(
-          entry.holdingRationale || '',
-          vault
-        ),
-        supportingExcerpt: entry.supportingExcerpt
-          ? this.privacyRouter.rehydrate(entry.supportingExcerpt, vault)
-          : undefined,
-      }));
+    const rehydratedCitationAudit = this.rehydrateCitationAuditEntries(
+      gateResult.updatedCitationAudit,
+      vault
+    );
 
     const persisted = this.db.updateMessageReviewState(messageId, {
       adversarialReviews: rehydratedReviews,
@@ -1443,6 +1582,7 @@ export class LegalAgentLoop {
       reviewModeUsed: advConfig.mode,
       toolCalls: [redlineCall],
       adversarialReviews: latestAssistant?.adversarialReviews ?? [],
+      citationAudit: latestAssistant?.citationAudit,
       revisionRoundsCompleted: latestAssistant?.revisionRoundsCompleted ?? 0,
       createdAt: new Date().toISOString(),
     };

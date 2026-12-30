@@ -311,6 +311,7 @@ export interface CitationAuditEntry {
   id: string;
   rawCitation: string;
   normalizedCitation: string;
+  parallelCitations?: string[];
   citationKind: CitationKind;
   draftCaseName?: string;
   draftProposition: string;
@@ -326,6 +327,7 @@ export interface CitationAuditEntry {
   courtListenerUrl?: string;
   caseNameMismatch?: boolean;
   localSourceBates?: string;
+  hasFullOpinionText?: boolean;
   // Axis 2: Holding & Context Match
   holdingMatch: CitationHoldingMatch;
   matchedOpinionRole: OpinionSegmentRole;

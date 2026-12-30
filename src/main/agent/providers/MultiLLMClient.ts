@@ -76,6 +76,7 @@ export class MultiLLMClient {
     claudeMcpConfigJson?: string;
     codexConfigFlags?: string[];
     courtlistenerToken?: string;
+    mcpEnvVars?: Record<string, string>;
   } {
     const courtlistenerToken = this.db.getCourtListenerToken() || undefined;
     const enabledCustomServers = this.db
@@ -124,6 +125,7 @@ export class MultiLLMClient {
     }
 
     if (baseCli === 'codex-cli') {
+      const mcpEnvVars: Record<string, string> = {};
       const codexConfigFlags: string[] = [
         '--config',
         `mcp_servers.courtlistener.command=${escapeTomlString('npx')}`,
@@ -131,9 +133,10 @@ export class MultiLLMClient {
         `mcp_servers.courtlistener.args=[${escapeTomlString('-y')},${escapeTomlString('courtlistener-mcp')}]`,
       ];
       if (courtlistenerToken) {
+        // Forward token via process env + env_vars allowlist so secrets are never exposed in CLI argv
         codexConfigFlags.push(
           '--config',
-          `mcp_servers.courtlistener.env.COURTLISTENER_API_TOKEN=${escapeTomlString(courtlistenerToken)}`
+          `mcp_servers.courtlistener.env_vars=[${escapeTomlString('COURTLISTENER_API_TOKEN')}]`
         );
       }
 
@@ -150,13 +153,18 @@ export class MultiLLMClient {
             `mcp_servers.${key}.args=[${argsToml}]`
           );
           if (srv.env) {
+            const validEnvKeys: string[] = [];
             for (const [envKey, envVal] of Object.entries(srv.env)) {
               if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(envKey)) {
-                codexConfigFlags.push(
-                  '--config',
-                  `mcp_servers.${key}.env.${envKey}=${escapeTomlString(envVal)}`
-                );
+                validEnvKeys.push(envKey);
+                mcpEnvVars[envKey] = String(envVal);
               }
+            }
+            if (validEnvKeys.length > 0) {
+              codexConfigFlags.push(
+                '--config',
+                `mcp_servers.${key}.env_vars=[${validEnvKeys.map(escapeTomlString).join(',')}]`
+              );
             }
           }
         }
@@ -165,6 +173,7 @@ export class MultiLLMClient {
       return {
         codexConfigFlags,
         ...(courtlistenerToken ? { courtlistenerToken } : {}),
+        ...(Object.keys(mcpEnvVars).length > 0 ? { mcpEnvVars } : {}),
       };
     }
 

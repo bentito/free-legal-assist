@@ -215,6 +215,7 @@ const escapeRegex = (raw: string): string =>
 
 interface InlineCitationRenderOptions {
   msgId?: string;
+  lineKey?: string;
   citationAudit?: CitationAuditEntry[];
   activePopoverKey?: string | null;
   onTogglePopover?: (key: string | null) => void;
@@ -235,11 +236,14 @@ const highlightCitationsOnly = (
   for (const entry of auditEntries) {
     auditLookup.set(entry.normalizedCitation.toLowerCase(), entry);
     auditLookup.set(entry.rawCitation.toLowerCase(), entry);
+    for (const parallel of entry.parallelCitations || []) {
+      auditLookup.set(parallel.toLowerCase(), entry);
+    }
   }
   const extraParts = Array.from(
     new Set(
       auditEntries
-        .flatMap((e) => [e.rawCitation, e.normalizedCitation])
+        .flatMap((e) => [e.rawCitation, e.normalizedCitation, ...(e.parallelCitations || [])])
         .filter((s) => s && s.trim().length >= 4)
     )
   )
@@ -261,7 +265,7 @@ const highlightCitationsOnly = (
       const normalizedPart = part.replace(/\s+/g, ' ').trim().toLowerCase();
       const audited = auditLookup.get(normalizedPart);
       if (audited && options?.onTogglePopover) {
-        const popKey = `${options.msgId || 'msg'}:${keyPrefix}:${i}`;
+        const popKey = `${options.msgId || 'msg'}:${options.lineKey || 'l'}:${keyPrefix}:${i}`;
         const isPopOpen = options.activePopoverKey === popKey;
         const flagged = isCitationFlagged(audited);
         const isVerifiedAndSupported =
@@ -497,7 +501,7 @@ const renderCalmLegalContent = (
                 <tr className="border-b border-white/[0.08] bg-white/[0.03] text-zinc-200 font-semibold">
                   {header.map((cell, ci) => (
                     <th key={ci} className="px-3 py-2 align-top">
-                      {highlightInlineCitations(cell, options)}
+                      {highlightInlineCitations(cell, options ? { ...options, lineKey: `th-${startIdx}-${ci}` } : undefined)}
                     </th>
                   ))}
                 </tr>
@@ -507,7 +511,7 @@ const renderCalmLegalContent = (
                   <tr key={ri} className="hover:bg-white/[0.015]">
                     {row.map((cell, ci) => (
                       <td key={ci} className="px-3 py-2 align-top text-zinc-300">
-                        {highlightInlineCitations(cell, options)}
+                        {highlightInlineCitations(cell, options ? { ...options, lineKey: `td-${startIdx}-${ri}-${ci}` } : undefined)}
                       </td>
                     ))}
                   </tr>
@@ -543,7 +547,7 @@ const renderCalmLegalContent = (
           key={`bq-${idx}`}
           className="px-3.5 py-2 rounded-lg bg-white/[0.03] border-l-2 border-amber-400/60 text-[13px] text-zinc-300"
         >
-          {highlightInlineCitations(cleanedQuote, options)}
+          {highlightInlineCitations(cleanedQuote, options ? { ...options, lineKey: `bq-${idx}` } : undefined)}
         </div>
       );
       idx++;
@@ -555,7 +559,7 @@ const renderCalmLegalContent = (
       const hText = line.replace(/^####\s+/, '').replace(/^\*\*([\s\S]+)\*\*$/, '$1');
       elements.push(
         <h5 key={`h4-${idx}`} className="text-[13px] font-semibold text-zinc-200 pt-1.5">
-          {highlightInlineCitations(hText, options)}
+          {highlightInlineCitations(hText, options ? { ...options, lineKey: `h4-${idx}` } : undefined)}
         </h5>
       );
       idx++;
@@ -570,7 +574,7 @@ const renderCalmLegalContent = (
             isModelError ? 'text-rose-300' : 'text-zinc-100 pt-2'
           }`}
         >
-          {highlightInlineCitations(hText, options)}
+          {highlightInlineCitations(hText, options ? { ...options, lineKey: `h3-${idx}` } : undefined)}
         </h4>
       );
       idx++;
@@ -583,7 +587,7 @@ const renderCalmLegalContent = (
           key={`h2-${idx}`}
           className="text-[15px] font-semibold text-zinc-100 pt-3 pb-0.5 border-b border-white/[0.06]"
         >
-          {highlightInlineCitations(hText, options)}
+          {highlightInlineCitations(hText, options ? { ...options, lineKey: `h2-${idx}` } : undefined)}
         </h3>
       );
       idx++;
@@ -601,7 +605,7 @@ const renderCalmLegalContent = (
           key={`cap-${idx}`}
           className="text-[12.5px] font-semibold tracking-wide text-zinc-100 pt-2.5"
         >
-          {highlightInlineCitations(line, options)}
+          {highlightInlineCitations(line, options ? { ...options, lineKey: `cap-${idx}` } : undefined)}
         </div>
       );
       idx++;
@@ -617,7 +621,7 @@ const renderCalmLegalContent = (
             {numberedMatch[1]}
           </span>
           <div className="flex-1 min-w-0">
-            {highlightInlineCitations(numberedMatch[2], options)}
+            {highlightInlineCitations(numberedMatch[2], options ? { ...options, lineKey: `num-${idx}` } : undefined)}
           </div>
         </div>
       );
@@ -632,7 +636,7 @@ const renderCalmLegalContent = (
         <div key={`bul-${idx}`} className="flex items-start gap-2.5 pl-4">
           <span className="text-zinc-500 shrink-0 select-none">•</span>
           <div className="flex-1 min-w-0">
-            {highlightInlineCitations(bulletMatch[2], options)}
+            {highlightInlineCitations(bulletMatch[2], options ? { ...options, lineKey: `bul-${idx}` } : undefined)}
           </div>
         </div>
       );
@@ -642,7 +646,7 @@ const renderCalmLegalContent = (
 
     elements.push(
       <p key={`p-${idx}`} className="text-zinc-200/95">
-        {highlightInlineCitations(rawLine, options)}
+        {highlightInlineCitations(rawLine, options ? { ...options, lineKey: `p-${idx}` } : undefined)}
       </p>
     );
     idx++;
@@ -2308,6 +2312,9 @@ export const App: React.FC = () => {
                   (acc, r) => acc + r.objections.length,
                   0
                 );
+                const objectionsWereCured = (msg.revisionRoundsCompleted ?? 0) > 0;
+                const hasUnresolvedObjections =
+                  totalObjections > 0 && !objectionsWereCured;
                 const failedReviews = msg.adversarialReviews.filter(
                   (r) =>
                     r.status === 'ERROR' ||
@@ -2458,20 +2465,22 @@ export const App: React.FC = () => {
                                   }))
                                 }
                                 className={`inline-flex items-center gap-1 transition cursor-pointer ${
-                                  flaggedCitationCount > 0
+                                  flaggedCitationCount > 0 || hasUnresolvedObjections
                                     ? 'text-amber-300 hover:text-amber-200'
                                     : 'text-emerald-400/85 hover:text-emerald-300'
                                 }`}
                                 title="Click to toggle Second-Chair Peer Review objections, citations, and cures"
                               >
-                                {flaggedCitationCount > 0 && (
+                                {(flaggedCitationCount > 0 || hasUnresolvedObjections) && (
                                   <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
                                 )}
                                 <span>
                                   Peer Reviewed ({msg.adversarialReviews.length}{' '}
                                   checks
                                   {totalObjections > 0
-                                    ? `, ${totalObjections} cured`
+                                    ? objectionsWereCured
+                                      ? `, ${totalObjections} cured`
+                                      : `, ${totalObjections} unresolved`
                                     : ''}
                                   {flaggedCitationCount > 0
                                     ? ` • ${flaggedCitationCount} citation warning${flaggedCitationCount === 1 ? '' : 's'}`
@@ -3035,7 +3044,9 @@ export const App: React.FC = () => {
                                         isRevFailed
                                           ? 'bg-rose-500/20 text-rose-200 border border-rose-400/40'
                                           : rev.objections.length > 0
-                                            ? 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/25'
+                                            ? objectionsWereCured
+                                              ? 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/25'
+                                              : 'bg-amber-500/15 text-amber-200 border border-amber-500/35'
                                             : 'bg-white/[0.05] text-zinc-300'
                                       }`}
                                     >
@@ -3044,7 +3055,9 @@ export const App: React.FC = () => {
                                         : isRevFailed
                                           ? 'Auditor Unavailable'
                                           : rev.objections.length > 0
-                                            ? `${rev.objections.length} Cured`
+                                            ? objectionsWereCured
+                                              ? `${rev.objections.length} Cured`
+                                              : `${rev.objections.length} Unresolved`
                                             : 'Verified'}
                                     </span>
                                   </div>
@@ -3535,18 +3548,33 @@ export const App: React.FC = () => {
             onNewIssue={() => openNewIssueDialog({ matter: activeMatter })}
             onMergeBackIssue={handleMergeBackIssue}
             onSynthesizeMasterBrief={handleSynthesizeMasterBrief}
-            latestReviewIncomplete={Boolean(
-              visibleMessages
+            latestReviewStatus={(() => {
+              const latestAssistant = visibleMessages
                 .filter((m) => m.role === 'assistant')
-                .slice(-1)[0]
-                ?.adversarialReviews.some(
-                  (r) =>
-                    r.status === 'ERROR' ||
-                    r.verdict === 'ERROR' ||
-                    r.status === 'SKIPPED' ||
-                    r.verdict === 'SKIPPED'
-                )
-            )}
+                .slice(-1)[0];
+              if (!latestAssistant || latestAssistant.adversarialReviews.length === 0) {
+                return 'unreviewed';
+              }
+              const hasErr = latestAssistant.adversarialReviews.some(
+                (r) =>
+                  r.status === 'ERROR' ||
+                  r.verdict === 'ERROR' ||
+                  r.status === 'SKIPPED' ||
+                  r.verdict === 'SKIPPED'
+              );
+              if (hasErr) return 'incomplete';
+              const objCount = latestAssistant.adversarialReviews.reduce(
+                (acc, r) => acc + r.objections.length,
+                0
+              );
+              const hasUnresolved =
+                objCount > 0 && (latestAssistant.revisionRoundsCompleted ?? 0) === 0;
+              const hasFlaggedCite = (latestAssistant.citationAudit || []).some(
+                isCitationFlagged
+              );
+              if (hasUnresolved || hasFlaggedCite) return 'warnings';
+              return 'reviewed';
+            })()}
           />
         </>
       )}

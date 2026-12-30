@@ -92,7 +92,22 @@ export interface CitationVerificationResult {
 
 const COURTLISTENER_BASE_URL = 'https://www.courtlistener.com';
 const MAX_LOOKUP_BATCH = 250;
-const DEFAULT_MAX_OPINION_FETCHES = 6;
+const DEFAULT_MAX_OPINION_FETCHES = 12;
+const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+
+function createFetchSignal(timeoutMs: number): AbortSignal | undefined {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return undefined;
+}
+
+function buildLookupKeys(citation: string): string[] {
+  const norm = normalizeSpaces(citation).toLowerCase();
+  if (!norm) return [];
+  const compact = norm.replace(/\.\s+(?=[0-9a-z])/g, '.');
+  return compact !== norm ? [norm, compact] : [norm];
+}
 
 const CASE_NAME_STOPWORDS = new Set([
   'v',
@@ -272,11 +287,11 @@ function extractCaseNameBefore(text: string, startIndex: number): string | undef
   return undefined;
 }
 
-function extractPropositionWindow(
+function extractPropositionWindowBounds(
   text: string,
   startIndex: number,
   endIndex: number
-): string {
+): { left: number; right: number; proposition: string } {
   // Expand to sentence boundaries around the citation, bounded to ~450 chars
   let left = startIndex;
   let sentenceBreaksLeft = 0;
@@ -310,22 +325,104 @@ function extractPropositionWindow(
 
   const rawWindow = cleanMarkdownInline(text.slice(left, right));
   const compacted = normalizeSpaces(rawWindow);
-  if (compacted.length <= 460) return compacted;
-  return `${compacted.slice(0, 457).trimEnd()}...`;
+  const proposition =
+    compacted.length <= 460 ? compacted : `${compacted.slice(0, 457).trimEnd()}...`;
+  return { left, right, proposition };
 }
 
-function extractQuotesFromWindow(windowText: string): string[] {
+const NON_CASE_QUOTE_SPEAKER_RE =
+  /(?:\b(?:trooper|officer|corporal|detective|sergeant|witness|deponent|plaintiff|defendant|affiant|victim|suspect|mr\.|ms\.|mrs\.|dr\.)\b[^.!?;]{0,65}\b(?:told|said|stated|testified|admitted|wrote|replied|asked|claimed|reported|conceded|swore)\b|\b(?:body[- ]worn camera|bwc|dashcam|affidavit|deposition|transcript|police report|email|letter|memorandum|contract|msa|agreement)\b[^.!?;]{0,65}\b(?:captures?|shows?|states?|reads?|records?|told|said|stated|testified)\b|\b(?:instruction|prompt|inquiry|question|request)\s*\(\s*$)/i;
+
+const CASE_QUOTE_ATTRIBUTION_RE =
+  /\b(?:held|holding|ruled|ruling|concluded|concluding|opinion|court|justice|judge|dissent(?:ing)?|concur(?:ring|rence)?|explained|explaining|observed|observing|noted|noting|stated\s+that)\b[^.!?;]{0,28}$/i;
+
+function spanDistance(aStart: number, aEnd: number, bStart: number, bEnd: number): number {
+  if (aEnd <= bStart) return bStart - aEnd;
+  if (bEnd <= aStart) return aStart - bEnd;
+  return 0;
+}
+
+function hasHardClauseBoundary(segment: string): boolean {
+  if (!segment) return false;
+  if (/[;\n]/.test(segment)) return true;
+  // Detect sentence break like "[STATE-BWC-0009]. In his" or "rule. However," without tripping on legal abbreviations
+  const re = /([A-Za-z0-9\]\)])([.!?])\s+(?=[A-Z\u201C"])/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(segment)) !== null) {
+    if (m[2] !== '.') return true;
+    const before = segment.slice(Math.max(0, m.index - 7), m.index + 1);
+    if (!/(?:\bv|U\.S|Vt|Supp|App|Fed|Cal|Del|No|St|Art|Ch|Cr|Civ|Dr|Mr|Ms|Cf|Id|et|al|F|A|P|S|N|R|C|E)$/i.test(before)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractAttributedQuotesForCitation(
+  text: string,
+  citeStart: number,
+  citeEnd: number,
+  winLeft: number,
+  winRight: number,
+  otherCitationSpans: Array<{ startIndex: number; endIndex: number }>
+): string[] {
   const quotes: string[] = [];
   const seen = new Set<string>();
+  const slice = text.slice(winLeft, winRight);
   const regex = /(?:\u201C([^\u201D]{12,320})\u201D|"([^"]{12,320})")/g;
   let m: RegExpExecArray | null;
-  while ((m = regex.exec(windowText)) !== null) {
+
+  while ((m = regex.exec(slice)) !== null) {
+    const qStart = winLeft + m.index;
+    const qEnd = qStart + m[0].length;
     const q = normalizeSpaces(m[1] || m[2] || '');
     const key = normalizeForQuoteSearch(q);
-    if (q.length >= 12 && !seen.has(key)) {
-      seen.add(key);
-      quotes.push(q);
+    if (q.length < 12 || seen.has(key)) continue;
+
+    // 0. Skip quotes that enclose/contain the citation itself (e.g., quoted user instructions or block quotes)
+    if (qStart <= citeStart && qEnd >= citeEnd) continue;
+
+    // 1. Do not cross a semicolon, newline, or sentence break between the citation and the quote
+    const betweenText =
+      qStart >= citeEnd
+        ? text.slice(citeEnd, qStart)
+        : citeStart >= qEnd
+          ? text.slice(qEnd, citeStart)
+          : '';
+    if (hasHardClauseBoundary(betweenText)) continue;
+
+    // 2. Skip if another citation in the SAME sentence/clause sits between this citation and the quote, or is strictly closer
+    const myDist = spanDistance(citeStart, citeEnd, qStart, qEnd);
+    const closerOther = otherCitationSpans.some((other) => {
+      if (other.endIndex < winLeft || other.startIndex > winRight) return false;
+      const otherBetween =
+        qStart >= other.endIndex
+          ? text.slice(other.endIndex, qStart)
+          : other.startIndex >= qEnd
+            ? text.slice(qEnd, other.startIndex)
+            : '';
+      if (hasHardClauseBoundary(otherBetween)) return false;
+
+      const otherDist = spanDistance(other.startIndex, other.endIndex, qStart, qEnd);
+      if (otherDist < myDist) return true;
+      if (qStart >= citeEnd && other.startIndex >= citeEnd && other.endIndex <= qStart) {
+        return true;
+      }
+      if (citeStart >= qEnd && other.startIndex >= qEnd && other.endIndex <= citeStart) {
+        return true;
+      }
+      return false;
+    });
+    if (closerOther) continue;
+
+    // 3. Skip quotes explicitly attributed to a witness/officer/BWC/exhibit rather than the cited opinion
+    const leadIn = cleanMarkdownInline(text.slice(Math.max(winLeft, qStart - 110), qStart));
+    if (NON_CASE_QUOTE_SPEAKER_RE.test(leadIn) && !CASE_QUOTE_ATTRIBUTION_RE.test(leadIn)) {
+      continue;
     }
+
+    seen.add(key);
+    quotes.push(q);
   }
   return quotes;
 }
@@ -378,8 +475,53 @@ export function extractCitationsFromDraft(draftText: string): ExtractedCitation[
     nonOverlapping.push(c);
   }
 
-  // Group parallel citations for the same case (e.g. "2003 VT 20, ¶¶ 13–20, 175 Vt. 123, 824 A.2d 539")
-  // and deduplicate identical normalized citations while keeping the richest context
+  // First pass: group parallel citations into contiguous spans before attributing quotes
+  const groupedSpans: Array<{
+    rawCitation: string;
+    normalizedCitation: string;
+    parallelCitations: string[];
+    citationKind: CitationKind;
+    pinpoint?: string;
+    startIndex: number;
+    endIndex: number;
+  }> = [];
+
+  for (let i = 0; i < nonOverlapping.length; i++) {
+    const match = nonOverlapping[i];
+    const prevSpan = groupedSpans[groupedSpans.length - 1];
+
+    // Check if this CASE match is a parallel reporter citation immediately following the previous CASE match
+    if (match.citationKind === 'CASE' && prevSpan && prevSpan.citationKind === 'CASE') {
+      const between = text.slice(prevSpan.endIndex, match.startIndex);
+      if (/^[\s,]*(?:¶{1,2}\s*\d+(?:\s*[–-]\s*\d+)?[\s,]*)?(?:at\s+\d+(?:\s*[–-]\s*\d+)?[\s,]*)?$/.test(between)) {
+        if (
+          match.normalizedCitation.toLowerCase() !== prevSpan.normalizedCitation.toLowerCase() &&
+          !prevSpan.parallelCitations.some(
+            (p) => p.toLowerCase() === match.normalizedCitation.toLowerCase()
+          )
+        ) {
+          prevSpan.parallelCitations.push(match.normalizedCitation);
+        }
+        prevSpan.endIndex = match.endIndex;
+        if (!prevSpan.pinpoint) {
+          prevSpan.pinpoint = extractPinpoint(text.slice(match.endIndex, match.endIndex + 28));
+        }
+        continue;
+      }
+    }
+
+    groupedSpans.push({
+      rawCitation: match.rawCitation,
+      normalizedCitation: match.normalizedCitation,
+      parallelCitations: [],
+      citationKind: match.citationKind,
+      pinpoint: extractPinpoint(text.slice(match.endIndex, match.endIndex + 28)),
+      startIndex: match.startIndex,
+      endIndex: match.endIndex,
+    });
+  }
+
+  // Second pass: attribute propositions/quotes using full knowledge of sibling citation spans, then deduplicate
   const grouped: Array<{
     rawCitation: string;
     normalizedCitation: string;
@@ -395,67 +537,71 @@ export function extractCitationsFromDraft(draftText: string): ExtractedCitation[
 
   const byKey = new Map<string, number>();
 
-  for (let i = 0; i < nonOverlapping.length; i++) {
-    const match = nonOverlapping[i];
-    const prevGrouped = grouped[grouped.length - 1];
+  for (let i = 0; i < groupedSpans.length; i++) {
+    const span = groupedSpans[i];
+    const otherSpans = groupedSpans.filter((_, idx) => idx !== i);
+    const bounds = extractPropositionWindowBounds(text, span.startIndex, span.endIndex);
+    const quotes = extractAttributedQuotesForCitation(
+      text,
+      span.startIndex,
+      span.endIndex,
+      bounds.left,
+      bounds.right,
+      otherSpans
+    );
+    const caseName =
+      span.citationKind === 'CASE' ? extractCaseNameBefore(text, span.startIndex) : undefined;
 
-    // Check if this CASE match is a parallel reporter citation immediately following the previous CASE match
-    if (match.citationKind === 'CASE' && prevGrouped && prevGrouped.citationKind === 'CASE') {
-      const between = text.slice(prevGrouped.endIndex, match.startIndex);
-      if (/^[\s,]*(?:¶{1,2}\s*\d+(?:\s*[–-]\s*\d+)?[\s,]*)?(?:at\s+\d+(?:\s*[–-]\s*\d+)?[\s,]*)?$/.test(between)) {
-        if (
-          match.normalizedCitation.toLowerCase() !== prevGrouped.normalizedCitation.toLowerCase() &&
-          !prevGrouped.parallelCitations.some(
-            (p) => p.toLowerCase() === match.normalizedCitation.toLowerCase()
-          )
-        ) {
-          prevGrouped.parallelCitations.push(match.normalizedCitation);
-          byKey.set(match.normalizedCitation.toLowerCase(), grouped.length - 1);
-        }
-        prevGrouped.endIndex = match.endIndex;
-        if (!prevGrouped.pinpoint) {
-          prevGrouped.pinpoint = extractPinpoint(text.slice(match.endIndex, match.endIndex + 28));
-        }
-        continue;
+    const allKeys = [span.normalizedCitation, ...span.parallelCitations].map((c) =>
+      c.toLowerCase()
+    );
+    let existingIdx: number | undefined;
+    for (const k of allKeys) {
+      if (byKey.has(k)) {
+        existingIdx = byKey.get(k);
+        break;
       }
     }
-
-    const dedupeKey = match.normalizedCitation.toLowerCase();
-    const existingIdx = byKey.get(dedupeKey);
-    const propWindow = extractPropositionWindow(text, match.startIndex, match.endIndex);
-    const quotes = extractQuotesFromWindow(propWindow);
-    const caseName =
-      match.citationKind === 'CASE' ? extractCaseNameBefore(text, match.startIndex) : undefined;
-    const pinpoint = extractPinpoint(text.slice(match.endIndex, match.endIndex + 28));
 
     if (existingIdx !== undefined) {
       const existing = grouped[existingIdx];
       if (!existing.draftCaseName && caseName) existing.draftCaseName = caseName;
-      if (!existing.pinpoint && pinpoint) existing.pinpoint = pinpoint;
+      if (!existing.pinpoint && span.pinpoint) existing.pinpoint = span.pinpoint;
+      for (const p of span.parallelCitations) {
+        if (
+          p.toLowerCase() !== existing.normalizedCitation.toLowerCase() &&
+          !existing.parallelCitations.some((ep) => ep.toLowerCase() === p.toLowerCase())
+        ) {
+          existing.parallelCitations.push(p);
+        }
+      }
+      const hadQuotes = existing.draftQuotes.length > 0;
       for (const q of quotes) {
         if (!existing.draftQuotes.some((eq) => normalizeForQuoteSearch(eq) === normalizeForQuoteSearch(q))) {
           existing.draftQuotes.push(q);
         }
       }
-      if (existing.draftQuotes.length === 0 && quotes.length > 0) {
-        existing.draftProposition = propWindow;
+      if (!hadQuotes && quotes.length > 0) {
+        existing.draftProposition = bounds.proposition;
       }
+      for (const k of allKeys) byKey.set(k, existingIdx);
       continue;
     }
 
     const entry = {
-      rawCitation: match.rawCitation,
-      normalizedCitation: match.normalizedCitation,
-      parallelCitations: [],
-      citationKind: match.citationKind,
+      rawCitation: span.rawCitation,
+      normalizedCitation: span.normalizedCitation,
+      parallelCitations: [...span.parallelCitations],
+      citationKind: span.citationKind,
       draftCaseName: caseName,
-      draftProposition: propWindow,
+      draftProposition: bounds.proposition,
       draftQuotes: quotes,
-      pinpoint,
-      startIndex: match.startIndex,
-      endIndex: match.endIndex,
+      pinpoint: span.pinpoint,
+      startIndex: span.startIndex,
+      endIndex: span.endIndex,
     };
-    byKey.set(dedupeKey, grouped.length);
+    const nextIdx = grouped.length;
+    for (const k of allKeys) byKey.set(k, nextIdx);
     grouped.push(entry);
   }
 
@@ -959,6 +1105,7 @@ export class CitationVerifier {
   private fetchImpl?: typeof fetch;
   private allowLiveInTest: boolean;
   private maxLiveOpinionFetches: number;
+  private fetchTimeoutMs: number;
 
   constructor(
     private db: LegalDatabase,
@@ -966,11 +1113,13 @@ export class CitationVerifier {
       fetchImpl?: typeof fetch;
       allowLiveInTest?: boolean;
       maxLiveOpinionFetches?: number;
+      fetchTimeoutMs?: number;
     }
   ) {
     this.fetchImpl = options?.fetchImpl;
     this.allowLiveInTest = Boolean(options?.allowLiveInTest);
     this.maxLiveOpinionFetches = options?.maxLiveOpinionFetches ?? DEFAULT_MAX_OPINION_FETCHES;
+    this.fetchTimeoutMs = options?.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
   }
 
   private getEffectiveFetch(): typeof fetch | null {
@@ -985,14 +1134,27 @@ export class CitationVerifier {
     return typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null;
   }
 
+  private verifyQuotesAgainstLocalCorpus(
+    quotes: string[],
+    docContent: string
+  ): 'LOCAL_CORPUS' | 'NOT_FOUND_IN_OPINION' | 'NO_QUOTE' {
+    if (!quotes || quotes.length === 0) return 'NO_QUOTE';
+    const normDoc = normalizeForQuoteSearch(docContent);
+    const normQuotes = quotes.map(normalizeForQuoteSearch).filter((q) => q.length >= 10);
+    if (normQuotes.length === 0) return 'NO_QUOTE';
+    const allFound = normQuotes.every((nq) => normDoc.includes(nq));
+    return allFound ? 'LOCAL_CORPUS' : 'NOT_FOUND_IN_OPINION';
+  }
+
   private findInLocalAuthorityCorpus(
     extracted: ExtractedCitation,
     authorityDocs: MatterDocument[]
   ): { doc: MatterDocument; excerpt: string } | null {
+    // Match strictly on citation identifiers (normalized + parallel citations) — never on case name alone,
+    // so a fabricated reporter paired with a real local case name cannot bypass NOT_FOUND.
     const needles = [
       extracted.normalizedCitation,
       ...extracted.parallelCitations,
-      extracted.draftCaseName || '',
     ]
       .map((s) => s.trim())
       .filter((s) => s.length >= 4);
@@ -1095,8 +1257,12 @@ export class CitationVerifier {
     try {
       const opUrl = `${COURTLISTENER_BASE_URL}/api/rest/v4/opinions/?cluster=${encodeURIComponent(
         String(cluster.id)
-      )}&fields=id,type,author_str,per_curiam,plain_text,html_with_citations,html_lawbox,html_columbia`;
-      const opRes = await fetchFn(opUrl, { method: 'GET', headers });
+      )}&fields=id,type,author_str,per_curiam,plain_text,html_with_citations,html_lawbox,html_columbia,html`;
+      const opRes = await fetchFn(opUrl, {
+        method: 'GET',
+        headers,
+        signal: createFetchSignal(this.fetchTimeoutMs),
+      });
       if (opRes.status === 429) {
         liveFetchCounter.rateLimited = true;
         return null;
@@ -1112,14 +1278,17 @@ export class CitationVerifier {
       let enrichedCluster: CourtListenerClusterSummary = cluster;
       if (
         (!cluster.syllabus || !cluster.case_name || !cluster.absolute_url) &&
-        liveFetchCounter.count < this.maxLiveOpinionFetches
+        !liveFetchCounter.rateLimited
       ) {
         try {
-          liveFetchCounter.count++;
           const clUrl = `${COURTLISTENER_BASE_URL}/api/rest/v4/clusters/${encodeURIComponent(
             String(cluster.id)
           )}/?fields=id,case_name,date_filed,syllabus,headnotes,disposition,absolute_url`;
-          const clRes = await fetchFn(clUrl, { method: 'GET', headers });
+          const clRes = await fetchFn(clUrl, {
+            method: 'GET',
+            headers,
+            signal: createFetchSignal(this.fetchTimeoutMs),
+          });
           if (clRes.status === 429) {
             liveFetchCounter.rateLimited = true;
           } else if (clRes.ok) {
@@ -1139,6 +1308,198 @@ export class CitationVerifier {
     } catch {
       return null;
     }
+  }
+
+  private buildLocalCorpusEntry(params: {
+    ext: ExtractedCitation;
+    localMatch: { doc: MatterDocument; excerpt: string };
+    existenceDetail: string;
+    nowIso: string;
+  }): {
+    entry: CitationAuditEntry;
+    context: CitationVerificationContext;
+  } {
+    const { ext, localMatch, existenceDetail, nowIso } = params;
+    const quoteMatchLocation = this.verifyQuotesAgainstLocalCorpus(
+      ext.draftQuotes,
+      localMatch.doc.content || ''
+    );
+    const isMisquoted = quoteMatchLocation === 'NOT_FOUND_IN_OPINION';
+    const entry: CitationAuditEntry = {
+      id: ext.id,
+      rawCitation: ext.rawCitation,
+      normalizedCitation: ext.normalizedCitation,
+      parallelCitations: ext.parallelCitations.length > 0 ? ext.parallelCitations : undefined,
+      citationKind: ext.citationKind,
+      draftCaseName: ext.draftCaseName,
+      draftProposition: ext.draftProposition,
+      draftQuotes: ext.draftQuotes,
+      pinpoint: ext.pinpoint,
+      existenceStatus: 'VERIFIED_LOCAL_CORPUS',
+      existenceDetail,
+      localSourceBates: localMatch.doc.batesRange,
+      hasFullOpinionText: true,
+      holdingMatch: isMisquoted ? 'MISQUOTED' : 'UNVERIFIED',
+      matchedOpinionRole: 'LOCAL_CORPUS',
+      holdingRationale: isMisquoted
+        ? 'Draft quote could not be matched verbatim in the local authority text.'
+        : 'Matched in local STATUTE_AUTHORITY corpus; pending Citation Auditor review.',
+      supportingExcerpt: localMatch.excerpt,
+      quoteMatchLocation,
+      opinionBreakdownSummary: `Local corpus (${localMatch.doc.batesRange})`,
+      verifiedAt: nowIso,
+    };
+    const context: CitationVerificationContext = {
+      entryId: ext.id,
+      localCorpusExcerpt: localMatch.excerpt,
+      separateExcerpts: [],
+      hasFullOpinionText: true,
+    };
+    return { entry, context };
+  }
+
+  private async buildVerifiedClusterEntry(params: {
+    ext: ExtractedCitation;
+    bestCluster: CourtListenerClusterSummary;
+    existenceDetailPrefix?: string;
+    canCallCourtListener: boolean;
+    token: string | null;
+    fetchFn: typeof fetch | null;
+    liveFetchCounter: { count: number; rateLimited: boolean };
+    nowIso: string;
+  }): Promise<{
+    entry: CitationAuditEntry;
+    context: CitationVerificationContext;
+  }> {
+    const {
+      ext,
+      bestCluster,
+      existenceDetailPrefix,
+      canCallCourtListener,
+      token,
+      fetchFn,
+      liveFetchCounter,
+      nowIso,
+    } = params;
+
+    const canonicalName = bestCluster.case_name || bestCluster.case_name_full;
+    const caseNameMismatch = detectCaseNameMismatch(ext.draftCaseName, canonicalName);
+    const court = bestCluster.court || bestCluster.court_id;
+    const year = extractYearFromDate(bestCluster.date_filed);
+    const courtListenerUrl = formatAbsoluteCourtListenerUrl(
+      bestCluster.absolute_url,
+      bestCluster.id
+    );
+
+    let opinionInfo: CachedClusterOpinions | null = null;
+    if (canCallCourtListener && token && fetchFn) {
+      opinionInfo = await this.fetchClusterOpinions(
+        bestCluster,
+        fetchFn,
+        token,
+        liveFetchCounter
+      );
+    }
+
+    const baseDetail = caseNameMismatch
+      ? `Citation resolves to "${canonicalName}", which does NOT match draft case name "${ext.draftCaseName}".`
+      : existenceDetailPrefix ||
+        `Verified on CourtListener (${canonicalName || ext.normalizedCitation}).`;
+
+    if (opinionInfo && opinionInfo.hasFullText) {
+      const aligned = alignCitationToOpinions(ext, opinionInfo.segments, {
+        syllabus: opinionInfo.syllabus,
+        disposition: opinionInfo.disposition,
+        hasFullOpinionText: true,
+      });
+
+      const isSeparateQuoteHit =
+        aligned.quoteMatchLocation === 'DISSENT' ||
+        aligned.quoteMatchLocation === 'CONCURRENCE' ||
+        aligned.quoteMatchLocation === 'CONCURRENCE_IN_PART' ||
+        aligned.quoteMatchLocation === 'PLURALITY';
+
+      return {
+        entry: {
+          id: ext.id,
+          rawCitation: ext.rawCitation,
+          normalizedCitation: ext.normalizedCitation,
+          parallelCitations: ext.parallelCitations.length > 0 ? ext.parallelCitations : undefined,
+          citationKind: 'CASE',
+          draftCaseName: ext.draftCaseName,
+          draftProposition: ext.draftProposition,
+          draftQuotes: ext.draftQuotes,
+          pinpoint: ext.pinpoint,
+          existenceStatus: 'VERIFIED',
+          existenceDetail: baseDetail,
+          canonicalCaseName: opinionInfo.caseName || canonicalName,
+          court: opinionInfo.court || court,
+          year: opinionInfo.year || year,
+          clusterId: bestCluster.id,
+          courtListenerUrl: opinionInfo.absoluteUrl || courtListenerUrl,
+          caseNameMismatch,
+          hasFullOpinionText: true,
+          holdingMatch: isSeparateQuoteHit
+            ? 'DISSENT_OR_CONCURRENCE_ONLY'
+            : aligned.quoteMatchLocation === 'NOT_FOUND_IN_OPINION'
+              ? 'MISQUOTED'
+              : 'UNVERIFIED',
+          matchedOpinionRole: aligned.matchedOpinionRole,
+          matchedOpinionAuthor: aligned.matchedOpinionAuthor,
+          holdingRationale: isSeparateQuoteHit
+            ? `Quoted language appears only in the ${aligned.quoteMatchLocation.toLowerCase().replace(/_/g, ' ')}${aligned.matchedOpinionAuthor ? ` (${aligned.matchedOpinionAuthor})` : ''}, not the majority holding.`
+            : aligned.quoteMatchLocation === 'NOT_FOUND_IN_OPINION'
+              ? 'Draft quote could not be matched verbatim in the retrieved opinion text.'
+              : 'Opinion retrieved; pending Citation Auditor holding-alignment scoring.',
+          supportingExcerpt: aligned.supportingExcerpt,
+          quoteMatchLocation: aligned.quoteMatchLocation,
+          opinionBreakdownSummary: opinionInfo.opinionBreakdownSummary,
+          verifiedAt: nowIso,
+        },
+        context: {
+          entryId: ext.id,
+          majorityExcerpt: aligned.majorityExcerpt,
+          separateExcerpts: aligned.separateExcerpts,
+          syllabusOrDisposition: aligned.syllabusOrDisposition,
+          hasFullOpinionText: true,
+        },
+      };
+    }
+
+    return {
+      entry: {
+        id: ext.id,
+        rawCitation: ext.rawCitation,
+        normalizedCitation: ext.normalizedCitation,
+        parallelCitations: ext.parallelCitations.length > 0 ? ext.parallelCitations : undefined,
+        citationKind: 'CASE',
+        draftCaseName: ext.draftCaseName,
+        draftProposition: ext.draftProposition,
+        draftQuotes: ext.draftQuotes,
+        pinpoint: ext.pinpoint,
+        existenceStatus: 'VERIFIED',
+        existenceDetail: baseDetail,
+        canonicalCaseName: canonicalName,
+        court,
+        year,
+        clusterId: bestCluster.id,
+        courtListenerUrl,
+        caseNameMismatch,
+        hasFullOpinionText: false,
+        holdingMatch: 'UNVERIFIED',
+        matchedOpinionRole: 'UNKNOWN',
+        holdingRationale: liveFetchCounter.rateLimited
+          ? 'Case exists on CourtListener, but opinion text fetch was rate-limited (HTTP 429).'
+          : 'Case exists on CourtListener, but full opinion text was unavailable for holding verification.',
+        quoteMatchLocation: ext.draftQuotes.length > 0 ? 'UNKNOWN' : 'NO_QUOTE',
+        verifiedAt: nowIso,
+      },
+      context: {
+        entryId: ext.id,
+        separateExcerpts: [],
+        hasFullOpinionText: false,
+      },
+    };
   }
 
   async verifyDraftCitations(
@@ -1175,13 +1536,25 @@ export class CitationVerifier {
 
     if (canCallCourtListener && token && fetchFn && caseCitations.length > 0) {
       const uncached: string[] = [];
+      const seenUncached = new Set<string>();
       for (const c of caseCitations) {
-        const key = c.normalizedCitation.toLowerCase();
-        const cached = this.db.getCitationCache<CachedLookupEntry>(`lookup:${key}`);
-        if (cached) {
-          lookupResults.set(key, cached);
-        } else if (!uncached.includes(c.normalizedCitation)) {
-          uncached.push(c.normalizedCitation);
+        const citeForms = [c.normalizedCitation, ...c.parallelCitations];
+        for (const form of citeForms) {
+          const keys = buildLookupKeys(form);
+          let cachedHit: CachedLookupEntry | null = null;
+          for (const k of keys) {
+            const hit = this.db.getCitationCache<CachedLookupEntry>(`lookup:${k}`);
+            if (hit) {
+              cachedHit = hit;
+              break;
+            }
+          }
+          if (cachedHit) {
+            for (const k of keys) lookupResults.set(k, cachedHit);
+          } else if (keys[0] && !seenUncached.has(keys[0])) {
+            seenUncached.add(keys[0]);
+            uncached.push(form);
+          }
         }
       }
 
@@ -1200,6 +1573,7 @@ export class CitationVerifier {
                 Accept: 'application/json',
               },
               body: new URLSearchParams({ text: batch.join('\n') }).toString(),
+              signal: createFetchSignal(this.fetchTimeoutMs),
             }
           );
 
@@ -1231,9 +1605,11 @@ export class CitationVerifier {
                 clusters: Array.isArray(item.clusters) ? item.clusters : [],
               };
               const keysToStore = new Set<string>();
-              if (item.citation) keysToStore.add(normalizeSpaces(item.citation).toLowerCase());
+              if (item.citation) {
+                for (const k of buildLookupKeys(item.citation)) keysToStore.add(k);
+              }
               for (const nc of item.normalized_citations || []) {
-                keysToStore.add(normalizeSpaces(nc).toLowerCase());
+                for (const k of buildLookupKeys(nc)) keysToStore.add(k);
               }
               for (const k of keysToStore) {
                 lookupResults.set(k, entry);
@@ -1259,31 +1635,14 @@ export class CitationVerifier {
 
       if (ext.citationKind !== 'CASE') {
         if (localMatch) {
-          entries.push({
-            id: ext.id,
-            rawCitation: ext.rawCitation,
-            normalizedCitation: ext.normalizedCitation,
-            citationKind: ext.citationKind,
-            draftProposition: ext.draftProposition,
-            draftQuotes: ext.draftQuotes,
-            pinpoint: ext.pinpoint,
-            existenceStatus: 'VERIFIED_LOCAL_CORPUS',
+          const built = this.buildLocalCorpusEntry({
+            ext,
+            localMatch,
             existenceDetail: `Matched in local authority compendium (${localMatch.doc.batesRange}).`,
-            localSourceBates: localMatch.doc.batesRange,
-            holdingMatch: 'UNVERIFIED',
-            matchedOpinionRole: 'LOCAL_CORPUS',
-            holdingRationale: 'Matched in local STATUTE_AUTHORITY text; pending Citation Auditor review.',
-            supportingExcerpt: localMatch.excerpt,
-            quoteMatchLocation: ext.draftQuotes.length > 0 ? 'LOCAL_CORPUS' : 'NO_QUOTE',
-            opinionBreakdownSummary: `Local corpus (${localMatch.doc.batesRange})`,
-            verifiedAt: nowIso,
+            nowIso,
           });
-          contexts[ext.id] = {
-            entryId: ext.id,
-            localCorpusExcerpt: localMatch.excerpt,
-            separateExcerpts: [],
-            hasFullOpinionText: true,
-          };
+          entries.push(built.entry);
+          contexts[ext.id] = built.context;
         } else {
           entries.push({
             id: ext.id,
@@ -1296,6 +1655,7 @@ export class CitationVerifier {
             existenceStatus: 'OFFLINE_UNCHECKED',
             existenceDetail:
               'Not present in local STATUTE_AUTHORITY corpus; requires statutory/rule check.',
+            hasFullOpinionText: false,
             holdingMatch: 'UNVERIFIED',
             matchedOpinionRole: 'UNKNOWN',
             holdingRationale: 'Authority text was not retrieved for automated holding verification.',
@@ -1311,113 +1671,90 @@ export class CitationVerifier {
         continue;
       }
 
-      // Case citation: check CourtListener result first (when queried/cached)
-      const lookupHit = lookupResults.get(ext.normalizedCitation.toLowerCase());
+      // Case citation: check CourtListener result across primary + parallel citation forms (preferring 200 > 300 > 404)
+      let lookupHit: CachedLookupEntry | undefined;
+      for (const form of [ext.normalizedCitation, ...ext.parallelCitations]) {
+        for (const k of buildLookupKeys(form)) {
+          const candidate = lookupResults.get(k);
+          if (!candidate) continue;
+          if (!lookupHit) {
+            lookupHit = candidate;
+          } else if (candidate.status === 200 && lookupHit.status !== 200) {
+            lookupHit = candidate;
+          } else if (candidate.status === 300 && lookupHit.status !== 200 && lookupHit.status !== 300) {
+            lookupHit = candidate;
+          }
+        }
+      }
       const citationYear = ext.normalizedCitation.match(/\b((?:18|19|20)\d{2})\b/)?.[1];
 
       if (lookupHit && lookupHit.status === 200 && lookupHit.clusters.length > 0) {
         const bestCluster = pickBestCluster(lookupHit.clusters, ext.draftCaseName, citationYear)!;
-        const canonicalName = bestCluster.case_name || bestCluster.case_name_full;
-        const caseNameMismatch = detectCaseNameMismatch(ext.draftCaseName, canonicalName);
-        const court = bestCluster.court || bestCluster.court_id;
-        const year = extractYearFromDate(bestCluster.date_filed);
-        const courtListenerUrl = formatAbsoluteCourtListenerUrl(
-          bestCluster.absolute_url,
-          bestCluster.id
+        const built = await this.buildVerifiedClusterEntry({
+          ext,
+          bestCluster,
+          canCallCourtListener,
+          token,
+          fetchFn,
+          liveFetchCounter,
+          nowIso,
+        });
+        if (liveFetchCounter.rateLimited) rateLimited = true;
+        entries.push(built.entry);
+        contexts[ext.id] = built.context;
+        continue;
+      }
+
+      if (lookupHit && lookupHit.status === 300) {
+        const bestCluster = pickBestCluster(lookupHit.clusters, ext.draftCaseName, citationYear);
+        const exactDisambiguated = Boolean(
+          bestCluster &&
+            ext.draftCaseName &&
+            !detectCaseNameMismatch(
+              ext.draftCaseName,
+              bestCluster.case_name || bestCluster.case_name_full
+            )
         );
 
-        let opinionInfo: CachedClusterOpinions | null = null;
-        if (canCallCourtListener && token && fetchFn) {
-          opinionInfo = await this.fetchClusterOpinions(
+        if (exactDisambiguated && bestCluster) {
+          const built = await this.buildVerifiedClusterEntry({
+            ext,
             bestCluster,
-            fetchFn,
+            existenceDetailPrefix: `Disambiguated multiple CourtListener matches to ${bestCluster.case_name || bestCluster.case_name_full || ext.normalizedCitation}.`,
+            canCallCourtListener,
             token,
-            liveFetchCounter
-          );
+            fetchFn,
+            liveFetchCounter,
+            nowIso,
+          });
           if (liveFetchCounter.rateLimited) rateLimited = true;
-        }
-
-        if (opinionInfo && opinionInfo.hasFullText) {
-          const aligned = alignCitationToOpinions(ext, opinionInfo.segments, {
-            syllabus: opinionInfo.syllabus,
-            disposition: opinionInfo.disposition,
-            hasFullOpinionText: true,
-          });
-
-          const isSeparateQuoteHit =
-            aligned.quoteMatchLocation === 'DISSENT' ||
-            aligned.quoteMatchLocation === 'CONCURRENCE' ||
-            aligned.quoteMatchLocation === 'CONCURRENCE_IN_PART' ||
-            aligned.quoteMatchLocation === 'PLURALITY';
-
-          entries.push({
-            id: ext.id,
-            rawCitation: ext.rawCitation,
-            normalizedCitation: ext.normalizedCitation,
-            citationKind: 'CASE',
-            draftCaseName: ext.draftCaseName,
-            draftProposition: ext.draftProposition,
-            draftQuotes: ext.draftQuotes,
-            pinpoint: ext.pinpoint,
-            existenceStatus: 'VERIFIED',
-            existenceDetail: caseNameMismatch
-              ? `Citation resolves to "${canonicalName}", which does NOT match draft case name "${ext.draftCaseName}".`
-              : `Verified on CourtListener (${canonicalName || ext.normalizedCitation}).`,
-            canonicalCaseName: opinionInfo.caseName || canonicalName,
-            court: opinionInfo.court || court,
-            year: opinionInfo.year || year,
-            clusterId: bestCluster.id,
-            courtListenerUrl: opinionInfo.absoluteUrl || courtListenerUrl,
-            caseNameMismatch,
-            holdingMatch: isSeparateQuoteHit
-              ? 'DISSENT_OR_CONCURRENCE_ONLY'
-              : aligned.quoteMatchLocation === 'NOT_FOUND_IN_OPINION'
-                ? 'MISQUOTED'
-                : 'UNVERIFIED',
-            matchedOpinionRole: aligned.matchedOpinionRole,
-            matchedOpinionAuthor: aligned.matchedOpinionAuthor,
-            holdingRationale: isSeparateQuoteHit
-              ? `Quoted language appears only in the ${aligned.quoteMatchLocation.toLowerCase().replace(/_/g, ' ')}${aligned.matchedOpinionAuthor ? ` (${aligned.matchedOpinionAuthor})` : ''}, not the majority holding.`
-              : aligned.quoteMatchLocation === 'NOT_FOUND_IN_OPINION'
-                ? 'Draft quote could not be matched verbatim in the retrieved opinion text.'
-                : 'Opinion retrieved; pending Citation Auditor holding-alignment scoring.',
-            supportingExcerpt: aligned.supportingExcerpt,
-            quoteMatchLocation: aligned.quoteMatchLocation,
-            opinionBreakdownSummary: opinionInfo.opinionBreakdownSummary,
-            verifiedAt: nowIso,
-          });
-          contexts[ext.id] = {
-            entryId: ext.id,
-            majorityExcerpt: aligned.majorityExcerpt,
-            separateExcerpts: aligned.separateExcerpts,
-            syllabusOrDisposition: aligned.syllabusOrDisposition,
-            hasFullOpinionText: true,
-          };
+          entries.push(built.entry);
+          contexts[ext.id] = built.context;
         } else {
           entries.push({
             id: ext.id,
             rawCitation: ext.rawCitation,
             normalizedCitation: ext.normalizedCitation,
+            parallelCitations: ext.parallelCitations.length > 0 ? ext.parallelCitations : undefined,
             citationKind: 'CASE',
             draftCaseName: ext.draftCaseName,
             draftProposition: ext.draftProposition,
             draftQuotes: ext.draftQuotes,
             pinpoint: ext.pinpoint,
-            existenceStatus: 'VERIFIED',
-            existenceDetail: caseNameMismatch
-              ? `Citation resolves to "${canonicalName}", which does NOT match draft case name "${ext.draftCaseName}".`
-              : `Verified on CourtListener (${canonicalName || ext.normalizedCitation}).`,
-            canonicalCaseName: canonicalName,
-            court,
-            year,
-            clusterId: bestCluster.id,
-            courtListenerUrl,
-            caseNameMismatch,
+            existenceStatus: 'AMBIGUOUS',
+            existenceDetail: `Citation matched ${lookupHit.clusters.length} distinct CourtListener clusters; verify manually.`,
+            canonicalCaseName: bestCluster?.case_name || bestCluster?.case_name_full,
+            court: bestCluster?.court || bestCluster?.court_id,
+            year: extractYearFromDate(bestCluster?.date_filed),
+            clusterId: bestCluster?.id,
+            courtListenerUrl: bestCluster
+              ? formatAbsoluteCourtListenerUrl(bestCluster.absolute_url, bestCluster.id)
+              : undefined,
+            hasFullOpinionText: false,
             holdingMatch: 'UNVERIFIED',
             matchedOpinionRole: 'UNKNOWN',
-            holdingRationale: liveFetchCounter.rateLimited
-              ? 'Case exists on CourtListener, but opinion text fetch was rate-limited (HTTP 429).'
-              : 'Case exists on CourtListener, but full opinion text was unavailable for holding verification.',
+            holdingRationale:
+              'Multiple matching CourtListener opinions found; cannot automatically verify holding.',
             quoteMatchLocation: ext.draftQuotes.length > 0 ? 'UNKNOWN' : 'NO_QUOTE',
             verifiedAt: nowIso,
           });
@@ -1430,82 +1767,22 @@ export class CitationVerifier {
         continue;
       }
 
-      if (lookupHit && lookupHit.status === 300) {
-        const bestCluster = pickBestCluster(lookupHit.clusters, ext.draftCaseName, citationYear);
-        const exactDisambiguated =
-          bestCluster &&
-          ext.draftCaseName &&
-          !detectCaseNameMismatch(ext.draftCaseName, bestCluster.case_name || bestCluster.case_name_full);
-
-        entries.push({
-          id: ext.id,
-          rawCitation: ext.rawCitation,
-          normalizedCitation: ext.normalizedCitation,
-          citationKind: 'CASE',
-          draftCaseName: ext.draftCaseName,
-          draftProposition: ext.draftProposition,
-          draftQuotes: ext.draftQuotes,
-          pinpoint: ext.pinpoint,
-          existenceStatus: exactDisambiguated ? 'VERIFIED' : 'AMBIGUOUS',
-          existenceDetail: exactDisambiguated
-            ? `Disambiguated multiple CourtListener matches to ${bestCluster?.case_name}.`
-            : `Citation matched ${lookupHit.clusters.length} distinct CourtListener clusters; verify manually.`,
-          canonicalCaseName: bestCluster?.case_name || bestCluster?.case_name_full,
-          court: bestCluster?.court || bestCluster?.court_id,
-          year: extractYearFromDate(bestCluster?.date_filed),
-          clusterId: bestCluster?.id,
-          courtListenerUrl: bestCluster
-            ? formatAbsoluteCourtListenerUrl(bestCluster.absolute_url, bestCluster.id)
-            : undefined,
-          holdingMatch: 'UNVERIFIED',
-          matchedOpinionRole: 'UNKNOWN',
-          holdingRationale: exactDisambiguated
-            ? 'Ambiguous citation disambiguated by case name; full opinion holding check pending.'
-            : 'Multiple matching CourtListener opinions found; cannot automatically verify holding.',
-          quoteMatchLocation: ext.draftQuotes.length > 0 ? 'UNKNOWN' : 'NO_QUOTE',
-          verifiedAt: nowIso,
-        });
-        contexts[ext.id] = {
-          entryId: ext.id,
-          separateExcerpts: [],
-          hasFullOpinionText: false,
-        };
-        continue;
-      }
-
       if (lookupHit && (lookupHit.status === 404 || lookupHit.status === 400)) {
         if (localMatch) {
-          entries.push({
-            id: ext.id,
-            rawCitation: ext.rawCitation,
-            normalizedCitation: ext.normalizedCitation,
-            citationKind: 'CASE',
-            draftCaseName: ext.draftCaseName,
-            draftProposition: ext.draftProposition,
-            draftQuotes: ext.draftQuotes,
-            pinpoint: ext.pinpoint,
-            existenceStatus: 'VERIFIED_LOCAL_CORPUS',
+          const built = this.buildLocalCorpusEntry({
+            ext,
+            localMatch,
             existenceDetail: `Not returned by CourtListener (HTTP ${lookupHit.status}), but matched local authority compendium (${localMatch.doc.batesRange}).`,
-            localSourceBates: localMatch.doc.batesRange,
-            holdingMatch: 'UNVERIFIED',
-            matchedOpinionRole: 'LOCAL_CORPUS',
-            holdingRationale: 'Matched in local STATUTE_AUTHORITY corpus; pending Citation Auditor review.',
-            supportingExcerpt: localMatch.excerpt,
-            quoteMatchLocation: ext.draftQuotes.length > 0 ? 'LOCAL_CORPUS' : 'NO_QUOTE',
-            opinionBreakdownSummary: `Local corpus (${localMatch.doc.batesRange})`,
-            verifiedAt: nowIso,
+            nowIso,
           });
-          contexts[ext.id] = {
-            entryId: ext.id,
-            localCorpusExcerpt: localMatch.excerpt,
-            separateExcerpts: [],
-            hasFullOpinionText: true,
-          };
+          entries.push(built.entry);
+          contexts[ext.id] = built.context;
         } else {
           entries.push({
             id: ext.id,
             rawCitation: ext.rawCitation,
             normalizedCitation: ext.normalizedCitation,
+            parallelCitations: ext.parallelCitations.length > 0 ? ext.parallelCitations : undefined,
             citationKind: 'CASE',
             draftCaseName: ext.draftCaseName,
             draftProposition: ext.draftProposition,
@@ -1513,6 +1790,7 @@ export class CitationVerifier {
             pinpoint: ext.pinpoint,
             existenceStatus: 'NOT_FOUND',
             existenceDetail: `CourtListener citation-lookup returned status ${lookupHit.status} (no matching opinion found) and citation is absent from local matter authorities.`,
+            hasFullOpinionText: false,
             holdingMatch: 'UNVERIFIED',
             matchedOpinionRole: 'UNKNOWN',
             holdingRationale: 'Authority does not exist in CourtListener or local matter corpus.',
@@ -1530,32 +1808,14 @@ export class CitationVerifier {
 
       // Offline / no token / rate-limited / network error fallback
       if (localMatch) {
-        entries.push({
-          id: ext.id,
-          rawCitation: ext.rawCitation,
-          normalizedCitation: ext.normalizedCitation,
-          citationKind: 'CASE',
-          draftCaseName: ext.draftCaseName,
-          draftProposition: ext.draftProposition,
-          draftQuotes: ext.draftQuotes,
-          pinpoint: ext.pinpoint,
-          existenceStatus: 'VERIFIED_LOCAL_CORPUS',
+        const built = this.buildLocalCorpusEntry({
+          ext,
+          localMatch,
           existenceDetail: `Verified offline against local authority compendium (${localMatch.doc.batesRange}).`,
-          localSourceBates: localMatch.doc.batesRange,
-          holdingMatch: 'UNVERIFIED',
-          matchedOpinionRole: 'LOCAL_CORPUS',
-          holdingRationale: 'Matched in local STATUTE_AUTHORITY corpus; pending Citation Auditor review.',
-          supportingExcerpt: localMatch.excerpt,
-          quoteMatchLocation: ext.draftQuotes.length > 0 ? 'LOCAL_CORPUS' : 'NO_QUOTE',
-          opinionBreakdownSummary: `Local corpus (${localMatch.doc.batesRange})`,
-          verifiedAt: nowIso,
+          nowIso,
         });
-        contexts[ext.id] = {
-          entryId: ext.id,
-          localCorpusExcerpt: localMatch.excerpt,
-          separateExcerpts: [],
-          hasFullOpinionText: true,
-        };
+        entries.push(built.entry);
+        contexts[ext.id] = built.context;
       } else {
         const offlineReason = lookupErrorReason
           ? `${lookupErrorReason} Not found in local STATUTE_AUTHORITY corpus.`
@@ -1566,6 +1826,7 @@ export class CitationVerifier {
           id: ext.id,
           rawCitation: ext.rawCitation,
           normalizedCitation: ext.normalizedCitation,
+          parallelCitations: ext.parallelCitations.length > 0 ? ext.parallelCitations : undefined,
           citationKind: 'CASE',
           draftCaseName: ext.draftCaseName,
           draftProposition: ext.draftProposition,
@@ -1573,6 +1834,7 @@ export class CitationVerifier {
           pinpoint: ext.pinpoint,
           existenceStatus: 'OFFLINE_UNCHECKED',
           existenceDetail: offlineReason,
+          hasFullOpinionText: false,
           holdingMatch: 'UNVERIFIED',
           matchedOpinionRole: 'UNKNOWN',
           holdingRationale: 'Authority could not be retrieved online or from local matter corpus.',

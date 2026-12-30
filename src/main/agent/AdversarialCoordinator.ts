@@ -48,6 +48,42 @@ const VALID_OBJECTION_CATEGORIES = new Set<AdversarialObjection['category']>([
   'PROMPT_NONCOMPLIANCE',
 ]);
 
+const SIMULATOR_STOPWORDS = new Set([
+  'the', 'and', 'for', 'that', 'this', 'with', 'from', 'into', 'under', 'when',
+  'where', 'which', 'while', 'were', 'been', 'being', 'have', 'has', 'had',
+  'does', 'did', 'not', 'but', 'also', 'than', 'then', 'they', 'their', 'there',
+  'what', 'such', 'only', 'must', 'may', 'can', 'could', 'would', 'should',
+  'shall', 'will', 'about', 'above', 'after', 'before', 'court', 'held', 'hold',
+  'holding', 'case', 'state', 'vermont', 'united', 'states', 'opinion', 'draft',
+  'cite', 'cited', 'citing', 'authority', 'proposition', 'under', 'because',
+]);
+
+function countSubstantiveOverlap(proposition: string, excerpt: string, excludeText?: string): number {
+  const excluded = new Set(
+    (excludeText || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean)
+  );
+  const propTokens = Array.from(
+    new Set(
+      (proposition || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 4 && !SIMULATOR_STOPWORDS.has(w) && !excluded.has(w))
+    )
+  );
+  if (propTokens.length === 0) return 0;
+  const excerptLower = (excerpt || '').toLowerCase();
+  let hits = 0;
+  for (const tok of propTokens) {
+    if (excerptLower.includes(tok)) hits++;
+  }
+  return hits;
+}
+
 export class AdversarialCoordinator {
   constructor(private llmClient: MultiLLMClient) {}
 
@@ -62,6 +98,7 @@ export class AdversarialCoordinator {
     config: AdversarialConfig;
     citationDossier?: string;
     citationAudit?: CitationAuditEntry[];
+    enforceCredentialSkip?: boolean;
   }): Promise<{
     reviews: AdversarialReviewRecord[];
     requiresRevision: boolean;
@@ -80,6 +117,7 @@ export class AdversarialCoordinator {
       config,
       citationDossier,
       citationAudit = [],
+      enforceCredentialSkip = false,
     } = params;
 
     if (config.mode === 'direct_bypass') {
@@ -125,6 +163,7 @@ export class AdversarialCoordinator {
         isVermontCriminal,
         citationDossier,
         citationAudit,
+        enforceCredentialSkip,
       }),
     ];
 
@@ -145,6 +184,7 @@ export class AdversarialCoordinator {
           toolContext,
           matter,
           isVermontCriminal,
+          enforceCredentialSkip,
         })
       );
     }
@@ -229,10 +269,11 @@ export class AdversarialCoordinator {
         entry.quoteMatchLocation === 'CONCURRENCE_IN_PART' ||
         entry.quoteMatchLocation === 'PLURALITY';
 
-      // Guardrail 1: If Authority Exists is NOT_FOUND or OFFLINE_UNCHECKED, NEVER allow LLM memory to claim SUPPORTS_HOLDING.
+      // Guardrail 1: If Authority Exists is NOT_FOUND, OFFLINE_UNCHECKED, or AMBIGUOUS, NEVER allow LLM memory to claim SUPPORTS_HOLDING.
       if (
         entry.existenceStatus === 'NOT_FOUND' ||
-        entry.existenceStatus === 'OFFLINE_UNCHECKED'
+        entry.existenceStatus === 'OFFLINE_UNCHECKED' ||
+        entry.existenceStatus === 'AMBIGUOUS'
       ) {
         if (entry.existenceStatus === 'NOT_FOUND') {
           deterministicObjections.push({
@@ -249,7 +290,9 @@ export class AdversarialCoordinator {
           holdingRationale:
             entry.existenceStatus === 'NOT_FOUND'
               ? 'Authority not found on CourtListener or in local corpus — holding cannot be verified.'
-              : 'Authority unchecked online and absent from local corpus — holding cannot be verified.',
+              : entry.existenceStatus === 'AMBIGUOUS'
+                ? 'Citation matched multiple CourtListener clusters and could not be disambiguated — holding cannot be verified automatically.'
+                : 'Authority unchecked online and absent from local corpus — holding cannot be verified.',
         };
       }
 
@@ -325,6 +368,18 @@ export class AdversarialCoordinator {
         };
       }
 
+      // Guardrail 6: If full opinion/local text was NOT retrieved (e.g. fetch cap or 429), NEVER allow LLM memory to claim SUPPORTS_HOLDING.
+      if (entry.hasFullOpinionText === false) {
+        return {
+          ...entry,
+          holdingMatch: 'UNVERIFIED',
+          matchedOpinionRole: 'UNKNOWN',
+          holdingRationale:
+            entry.holdingRationale ||
+            'Full opinion text was not retrieved; holding alignment cannot be verified from memory.',
+        };
+      }
+
       if (llmAssessment) {
         return {
           ...entry,
@@ -337,6 +392,14 @@ export class AdversarialCoordinator {
           holdingRationale: llmAssessment.rationale || entry.holdingRationale,
           supportingExcerpt:
             entry.supportingExcerpt || llmAssessment.supportingExcerpt,
+        };
+      }
+
+      if (entry.holdingMatch === 'UNVERIFIED') {
+        return {
+          ...entry,
+          holdingRationale:
+            'Citation Auditor completed without returning a holding assessment for this citation; manual verification required.',
         };
       }
 
@@ -361,6 +424,7 @@ export class AdversarialCoordinator {
     isVermontCriminal: boolean;
     citationDossier?: string;
     citationAudit?: CitationAuditEntry[];
+    enforceCredentialSkip?: boolean;
   }): Promise<{
     review: AdversarialReviewRecord;
     assessments: CriticCitationAssessment[];
@@ -380,6 +444,7 @@ export class AdversarialCoordinator {
       isVermontCriminal,
       citationDossier,
       citationAudit = [],
+      enforceCredentialSkip = false,
     } = params;
 
     const includeDossier =
@@ -514,8 +579,8 @@ export class AdversarialCoordinator {
       }
     }
 
-    // Outside VITEST, never pretend a real unauthenticated provider approved a draft
-    if (!process.env.VITEST && provider !== 'legal-simulator') {
+    // Outside VITEST (or when enforceCredentialSkip is set), never pretend a real unauthenticated provider approved a draft
+    if ((!process.env.VITEST || enforceCredentialSkip) && provider !== 'legal-simulator') {
       const missingCredErr = `No active credentials or authenticated session found for ${provider}.`;
       return {
         review: {
@@ -586,15 +651,41 @@ export class AdversarialCoordinator {
                 rationale: 'Draft quote was not found verbatim in the retrieved opinion.',
               };
             }
-            if (entry.supportingExcerpt) {
+            if (entry.hasFullOpinionText === false) {
               return {
                 citationId: entry.id,
-                holdingMatch: 'SUPPORTS_HOLDING',
+                holdingMatch: 'UNVERIFIED',
+                matchedOpinionRole: 'UNKNOWN',
+                rationale: 'Opinion text unavailable for holding alignment.',
+              };
+            }
+            if (entry.supportingExcerpt) {
+              const quoteMatchedMajorityOrLocal =
+                entry.quoteMatchLocation === 'MAJORITY_OR_LEAD' ||
+                entry.quoteMatchLocation === 'COMBINED_UNSPLIT' ||
+                entry.quoteMatchLocation === 'LOCAL_CORPUS';
+              const substantiveOverlap = countSubstantiveOverlap(
+                entry.draftProposition,
+                entry.supportingExcerpt,
+                `${entry.draftCaseName || ''} ${entry.canonicalCaseName || ''} ${entry.normalizedCitation}`
+              );
+              if (quoteMatchedMajorityOrLocal || substantiveOverlap >= 2) {
+                return {
+                  citationId: entry.id,
+                  holdingMatch: 'SUPPORTS_HOLDING',
+                  matchedOpinionRole: entry.matchedOpinionRole,
+                  rationale:
+                    entry.existenceStatus === 'VERIFIED_LOCAL_CORPUS'
+                      ? `Matched in local authority compendium (${entry.localSourceBates || 'STATUTE_AUTHORITY'}) with substantive proposition overlap.`
+                      : `Verified against retrieved ${entry.matchedOpinionRole.toLowerCase().replace(/_/g, ' ')} excerpt.`,
+                };
+              }
+              return {
+                citationId: entry.id,
+                holdingMatch: 'UNVERIFIED',
                 matchedOpinionRole: entry.matchedOpinionRole,
                 rationale:
-                  entry.existenceStatus === 'VERIFIED_LOCAL_CORPUS'
-                    ? `Matched in local authority compendium (${entry.localSourceBates || 'STATUTE_AUTHORITY'}).`
-                    : `Verified against retrieved ${entry.matchedOpinionRole.toLowerCase().replace(/_/g, ' ')} excerpt.`,
+                  'Offline simulator found insufficient substantive overlap between draft proposition and retrieved excerpt; use a live Citation Auditor model or verify manually.',
               };
             }
             return {

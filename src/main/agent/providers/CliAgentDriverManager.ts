@@ -885,6 +885,7 @@ export class CliAgentDriverManager {
       codexConfigFlags?: string[];
       mcpConfigFilePath?: string;
       courtlistenerToken?: string;
+      mcpEnvVars?: Record<string, string>;
     };
   }): Promise<string> {
     const binary = this.resolveBinaryPath(params.providerId, params.binaryPath);
@@ -933,6 +934,7 @@ export class CliAgentDriverManager {
 
     const env: NodeJS.ProcessEnv = {
       ...baseEnv,
+      ...(params.mcpInjection?.mcpEnvVars || {}),
       ...customEnv,
       ...(params.mcpInjection?.mcpConfigFilePath
         ? { LEXHARNESS_MCP_CONFIG_PATH: params.mcpInjection.mcpConfigFilePath }
@@ -1128,48 +1130,76 @@ export class CliAgentDriverManager {
         input.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS || '16384',
     };
 
-    let lastError: Error | null = null;
-    for (const modelToUse of modelsToTry) {
-      const args = [
-        '-p',
-        '--output-format',
-        'text',
-        ...(modelToUse ? ['--model', modelToUse] : []),
-        '--system-prompt',
-        input.systemPrompt,
-        ...(input.claudeMcpConfigJson
-          ? ['--mcp-config', input.claudeMcpConfigJson]
-          : []),
-        input.userPrompt,
-      ];
-
+    // Write Claude MCP config JSON to a 0600 temporary file so tokens/env secrets stay out of CLI argv
+    let mcpTmpDir: string | null = null;
+    let mcpConfigFilePath: string | null = null;
+    if (input.claudeMcpConfigJson) {
       try {
-        const out = await this.spawnWithStdin(
-          input.binary,
-          args,
-          '',
-          claudeEnv,
-          input.cwd || this.getSafeFallbackCwd(),
-          180_000
-        );
-        const trimmed = out.trim();
-        if (trimmed) return trimmed;
-      } catch (err) {
-        lastError = err as Error;
-        if (
-          /not logged in|please run \/login|unauthenticated|unauthorized|invalid.*api[- ]?key/i.test(
-            lastError.message
-          )
-        ) {
-          break;
-        }
+        mcpTmpDir = this.createSafeTempDir('lexharness-claude-mcp-');
+        mcpConfigFilePath = path.join(mcpTmpDir, 'mcp-config.json');
+        fs.writeFileSync(mcpConfigFilePath, input.claudeMcpConfigJson, {
+          encoding: 'utf8',
+          mode: 0o600,
+        });
+      } catch {
+        mcpConfigFilePath = null;
       }
     }
 
-    if (lastError) {
-      throw lastError;
+    let lastError: Error | null = null;
+    try {
+      for (const modelToUse of modelsToTry) {
+        const args = [
+          '-p',
+          '--output-format',
+          'text',
+          ...(modelToUse ? ['--model', modelToUse] : []),
+          '--system-prompt',
+          input.systemPrompt,
+          ...(mcpConfigFilePath
+            ? ['--mcp-config', mcpConfigFilePath]
+            : input.claudeMcpConfigJson
+              ? ['--mcp-config', input.claudeMcpConfigJson]
+              : []),
+          input.userPrompt,
+        ];
+
+        try {
+          const out = await this.spawnWithStdin(
+            input.binary,
+            args,
+            '',
+            claudeEnv,
+            input.cwd || this.getSafeFallbackCwd(),
+            180_000
+          );
+          const trimmed = out.trim();
+          if (trimmed) return trimmed;
+        } catch (err) {
+          lastError = err as Error;
+          if (
+            /not logged in|please run \/login|unauthenticated|unauthorized|invalid.*api[- ]?key/i.test(
+              lastError.message
+            )
+          ) {
+            break;
+          }
+        }
+      }
+
+      if (lastError) {
+        throw lastError;
+      }
+      throw new Error('Claude CLI completed without writing an output message.');
+    } finally {
+      if (mcpTmpDir) {
+        try {
+          fs.rmSync(mcpTmpDir, { recursive: true, force: true });
+        } catch {
+          // Ignore temp cleanup errors
+        }
+      }
     }
-    throw new Error('Claude CLI completed without writing an output message.');
   }
 
   private static spawnWithStdin(
