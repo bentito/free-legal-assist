@@ -59,6 +59,17 @@ function pruneOnnxRuntimeBinaries(context) {
             }
           }
         }
+        // Drop unreferenced versioned macOS dylib duplicate when libonnxruntime.1.dylib is present
+        if (targetPlatform === 'darwin') {
+          const archDir = path.join(osPath, archEntry.name);
+          if (fs.existsSync(path.join(archDir, 'libonnxruntime.1.dylib'))) {
+            for (const f of fs.readdirSync(archDir)) {
+              if (/^libonnxruntime\.1\.\d+(?:\.\d+)*\.dylib$/.test(f)) {
+                fs.rmSync(path.join(archDir, f), { force: true });
+              }
+            }
+          }
+        }
       }
     }
   }
