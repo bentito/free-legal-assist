@@ -145,6 +145,27 @@ export interface AdversarialConfig {
   maxRevisionRounds: number;
 }
 
+export type ConfidentialEntityCategory =
+  | 'CLIENT_NAME'
+  | 'OPPOSING_PARTY'
+  | 'WITNESS_NAME'
+  | 'OFFICER_NAME'
+  | 'JUDGE_NAME'
+  | 'ORGANIZATION'
+  | 'LOCATION'
+  | 'DATE'
+  | 'FINANCIAL'
+  | 'DOCKET_ID'
+  | 'CONFIDENTIAL_TERM';
+
+export interface MatterConfidentialEntity {
+  id: string;
+  name: string;
+  category: ConfidentialEntityCategory;
+  mode?: 'redact' | 'allow';
+  source?: 'manual' | 'caption' | 'document_scan';
+}
+
 export interface Matter {
   id: string;
   name: string;
@@ -154,6 +175,7 @@ export interface Matter {
   jurisdiction: string;
   citationStyle: string;
   folderPath: string;
+  confidentialEntities?: MatterConfidentialEntity[];
   settled?: boolean;
   settledAt?: string;
   createdAt: string;
@@ -169,6 +191,7 @@ export interface UpdateMatterPayload {
   jurisdiction: string;
   citationStyle: string;
   folderPath: string;
+  confidentialEntities?: MatterConfidentialEntity[];
   settled?: boolean;
 }
 
@@ -426,7 +449,7 @@ export interface AgentSetupTerminalEvent {
 
 export type RouteTier = 'LOCAL_PRIVATE' | 'FAST_ECONOMY' | 'FRONTIER_REASONING';
 
-export type RoutingPolicyMode = 'smart_routing' | 'force_frontier' | 'local_only_airgapped';
+export type RoutingPolicyMode = 'smart_routing' | 'force_frontier';
 
 export interface PiiRedactedEntry {
   placeholder: string;
@@ -443,6 +466,7 @@ export interface PiiMaskingAudit {
   rehydrationSuccessful: boolean;
   redactedEntries?: PiiRedactedEntry[];
   scrubbedPromptPreview?: string;
+  scrubbedSystemPromptPreview?: string;
 }
 
 export interface RoutingDecisionLog {
@@ -531,10 +555,23 @@ export interface PrivacyRoutingSettings {
   policyMode: RoutingPolicyMode;
   debugModeEnabled: boolean;
   preDispatchReviewEnabled: boolean;
-  localSlmEndpoint?: string;
-  preferDirectMLorCoreML?: boolean;
   economyModelProvider?: LLMProviderId;
   economyModel?: string;
+}
+
+export interface PreDispatchReviewPayload {
+  matterId: string;
+  issueId?: string;
+  rawUserPrompt: string;
+  scrubbedPrompt: string;
+  scrubbedSystemPrompt: string;
+  scrubbedCorpusPreview: string;
+  selectedTier: RouteTier;
+  selectedProvider: LLMProviderId;
+  selectedModel: string;
+  requiresApproval: boolean;
+  piiAudit: PiiMaskingAudit;
+  decisionReason: string;
 }
 
 export interface AppBootstrapState {

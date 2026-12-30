@@ -216,16 +216,15 @@ describe('Phase 2 Item 7: LocalPrivacyModelRouter, PiiScrubberVault & RoutingDeb
       expect(result.onnxLogits.FAST_ECONOMY).toBeGreaterThan(0.70);
     });
 
-    it('routes air-gapped matters to LOCAL_PRIVATE regardless of prompt complexity', async () => {
+    it('routes substantive pleadings to FRONTIER_REASONING deterministically without LOCAL_PRIVATE/air-gapped tiers', async () => {
       const engine = new OnnxRouterEngine();
       const result = await engine.classify({
         userPrompt: 'Draft complex constitutional suppression motion under Vt. Const. art. 11',
-        isAirGappedMatter: true,
       });
 
-      expect(result.recommendedTier).toBe('LOCAL_PRIVATE');
-      expect(result.onnxLogits.LOCAL_PRIVATE).toBeGreaterThanOrEqual(0.90);
-      expect(result.decisionReason).toContain('Air-gapped');
+      expect(result.recommendedTier).toBe('FRONTIER_REASONING');
+      expect(result.onnxLogits.LOCAL_PRIVATE).toBe(0);
+      expect(result.onnxLogits.FRONTIER_REASONING).toBeGreaterThanOrEqual(0.80);
     });
   });
 
@@ -332,18 +331,26 @@ describe('Phase 2 Item 7: LocalPrivacyModelRouter, PiiScrubberVault & RoutingDeb
       expect(evaluation.scrubbedPrompt).toContain('[CLIENT_DEFENDANT_1]');
     });
 
-    it('respects local_only_airgapped policy mode for strictly on-device execution', async () => {
-      db.savePrivacyRoutingSettings({ policyMode: 'local_only_airgapped' });
-      const router = new LocalPrivacyModelRouter(db);
+    it('migrates legacy local_only_airgapped preference cleanly to smart_routing and strips localSlmEndpoint', async () => {
+      db.setKeyValue('privacy_routing_settings', {
+        policyMode: 'local_only_airgapped',
+        debugModeEnabled: false,
+        preDispatchReviewEnabled: true,
+        localSlmEndpoint: 'http://127.0.0.1:11434',
+      });
 
+      const migrated = db.getPrivacyRoutingSettings();
+      expect(migrated.policyMode).toBe('smart_routing');
+      expect(migrated.preDispatchReviewEnabled).toBe(true);
+      expect('localSlmEndpoint' in migrated).toBe(false);
+
+      const router = new LocalPrivacyModelRouter(db);
       const evaluation = await router.evaluateAndScrub({
         matter: sampleMatter,
         userPrompt: 'Draft complex constitutional motion under Vt. Const. art. 11 for Marcus Thorne',
       });
-
-      expect(evaluation.selectedTier).toBe('LOCAL_PRIVATE');
-      expect(evaluation.selectedModel).toBe('local-legal-engine');
-      expect(evaluation.decisionLog.costEstimate.selectedModelCostUSD).toBe(0.0);
+      expect(evaluation.selectedTier).toBe('FRONTIER_REASONING');
+      expect(evaluation.selectedModel).not.toBe('local-legal-engine');
     });
   });
 
@@ -505,5 +512,293 @@ describe('Phase 2 Item 7: LocalPrivacyModelRouter, PiiScrubberVault & RoutingDeb
         expect(str).toContain('EX-0001');
       }
     });
+  });
+
+  describe('Issue #16: Built-In ONNX PII Engine (Fail-Closed), Anti-Mosaic Tagging, Auto-Roster & Pre-Dispatch Gate', () => {
+    it('runs real pinned ONNX PII inference while strictly preserving H:M:S timestamps and multi-jurisdiction legal citations', async () => {
+      const classifier = new OnnxPiiClassifier();
+      const text =
+        'Unlisted witness Sarah Jenkins from Northstar Logistics LLC met at 142 North Main Street, Montpelier on November 3, 2026 ' +
+        'regarding a $418,732.19 demand. Body camera timestamp 23:21:10 remained clear. ' +
+        'Governing law in Vermont Superior Court cites State v. Sprague, 2003 VT 20, 942 F.3d 110, 512 F. Supp. 3d 400, ' +
+        '141 S. Ct. 2019, 42 U.S.C. § 1983, 29 C.F.R. § 1910.1200, Fed. R. Civ. P. 12(b)(6), and Fed. R. Evid. 404(b).';
+
+      const entities = await classifier.extractContextualEntities(text);
+      expect(classifier.isReady()).toBe(true);
+      expect(entities.some((e) => e.name.toLowerCase().includes('sarah jenkins'))).toBe(true);
+
+      const vault = new PiiScrubberVault();
+      vault.registerMatterRoster(sampleMatter, entities);
+      const { scrubbedText } = vault.scrub(text);
+
+      // Must redact person, calendar date, street address, and exact dollar figure
+      expect(scrubbedText).not.toContain('Sarah Jenkins');
+      expect(scrubbedText).not.toContain('November 3, 2026');
+      expect(scrubbedText).not.toContain('142 North Main Street');
+      expect(scrubbedText).not.toContain('$418,732.19');
+
+      // H:M:S timestamp and multi-jurisdiction authorities MUST remain 100% untouched
+      expect(scrubbedText).toContain('23:21:10');
+      expect(scrubbedText).toContain('State v. Sprague');
+      expect(scrubbedText).toContain('2003 VT 20');
+      expect(scrubbedText).toContain('942 F.3d 110');
+      expect(scrubbedText).toContain('512 F. Supp. 3d 400');
+      expect(scrubbedText).toContain('141 S. Ct. 2019');
+      expect(scrubbedText).toContain('42 U.S.C. § 1983');
+      expect(scrubbedText).toContain('29 C.F.R. § 1910.1200');
+      expect(scrubbedText).toContain('Fed. R. Civ. P. 12(b)(6)');
+      expect(scrubbedText).toContain('Fed. R. Evid. 404(b)');
+    }, 30000);
+
+    it('fails closed when the pinned ONNX model directory is missing (never silently falls back to regex-only)', async () => {
+      const brokenClassifier = new OnnxPiiClassifier('/nonexistent/lexharness/pii-model');
+      await expect(
+        brokenClassifier.extractContextualEntities('Contact Sarah Jenkins at 802-555-0100')
+      ).rejects.toThrow(/Local ONNX PII engine unavailable/i);
+    });
+
+    it('blocks leaks across system prompts, exhibit filenames, custom Bates prefixes, and critic tool args while rehydrating cleanly', async () => {
+      const matter = db.insertMatter({
+        id: 'matter-zero-bleed-test',
+        name: 'Evelyn Vance v. Cumberland Contractors LLC',
+        clientName: 'Evelyn Vance',
+        matterNumber: '26-CV-09112',
+        practiceArea: 'general_litigation',
+        jurisdiction: 'Vermont Superior Court, Civil Division',
+        citationStyle: 'The Bluebook (21st Ed.)',
+        folderPath: '/Users/counsel/Matters/26-CV-09112-Evelyn-Vance',
+        confidentialEntities: [
+          {
+            id: 'term-helios',
+            name: 'Project Helios',
+            category: 'CONFIDENTIAL_TERM',
+            mode: 'redact',
+            source: 'manual',
+          },
+        ],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+
+      // Verify caption auto-populated opposing party Cumberland Contractors LLC
+      expect(
+        matter.confidentialEntities?.some(
+          (e) => e.name === 'Cumberland Contractors LLC' && e.category === 'OPPOSING_PARTY'
+        )
+      ).toBe(true);
+
+      db.insertDocument({
+        id: 'doc-vance-demand',
+        matterId: matter.id,
+        title: 'Evelyn Vance Demand Letter',
+        fileName: 'Evelyn_Vance_Demand_Nov3.docx',
+        category: 'EXHIBIT',
+        batesRange: 'VANCE-0014',
+        pageCount: 3,
+        summary: 'Demand regarding Project Helios breach.',
+        content:
+          'On November 3, 2026 at 14:22:09, Evelyn Vance demanded $418,732.19 from Cumberland Contractors LLC over Project Helios [VANCE-0014].',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+
+      db.saveProviderCredential({
+        providerId: 'claude-cli',
+        apiKey: 'sk-ant-test-zero-bleed',
+      });
+      db.saveProviderCredential({
+        providerId: 'agy-acp',
+        apiKey: 'test-agy-zero-bleed',
+      });
+      db.saveProviderCredential({
+        providerId: 'codex-cli',
+        apiKey: 'sk-openai-test-zero-bleed',
+      });
+
+      const capturedBodies: string[] = [];
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const bodyStr = String(init?.body || '');
+        capturedBodies.push(bodyStr);
+        const url = String(_input);
+        if (url.includes('anthropic')) {
+          return new Response(
+            JSON.stringify({
+              content: [
+                {
+                  type: 'text',
+                  text: 'Memorandum regarding [CLIENT_DEFENDANT_1] and [OPPOSING_PARTY_1] citing [BATES_1-0014] for [CONFIDENTIAL_TERM_1] at 14:22:09.',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: '{"verdict":"APPROVE","severity":"NONE","objections":[],"dissentingConsiderations":"Clean draft referencing [CLIENT_DEFENDANT_1] and [BATES_1-0014]."}',
+                    },
+                  ],
+                },
+              },
+            ],
+            choices: [
+              {
+                message: {
+                  content:
+                    '{"verdict":"APPROVE","severity":"NONE","objections":[],"dissentingConsiderations":"Clean draft referencing [CLIENT_DEFENDANT_1] and [BATES_1-0014]."}',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      try {
+        const loop = new LegalAgentLoop(db);
+        const res = await loop.runTurn({
+          matterId: matter.id,
+          userPrompt:
+            'Draft a demand memo for Evelyn Vance against Cumberland Contractors LLC over Project Helios citing [VANCE-0014].',
+          overridePrimaryProvider: 'claude-cli',
+          overridePrimaryModel: 'claude-sonnet-5-5',
+          overrideReviewMode: 'multi_llm_default',
+        });
+
+        expect(capturedBodies.length).toBeGreaterThanOrEqual(2);
+        for (const body of capturedBodies) {
+          expect(body).not.toContain('Evelyn');
+          expect(body).not.toContain('Vance');
+          expect(body).not.toContain('26-CV-09112');
+          expect(body).not.toContain('/Users/counsel');
+          expect(body).not.toContain('Evelyn_Vance_Demand_Nov3.docx');
+          expect(body).not.toContain('VANCE-0014');
+          expect(body).not.toContain('Project Helios');
+          expect(body).not.toContain('Cumberland Contractors LLC');
+          expect(body).not.toContain('November 3, 2026');
+          expect(body).not.toContain('$418,732.19');
+          expect(body).toContain('14:22:09');
+        }
+
+        // Rehydrated draft restores client, opposing party, custom Bates stamp, and term
+        expect(res.assistantMessage.content).toContain('Evelyn Vance');
+        expect(res.assistantMessage.content).toContain('Cumberland Contractors LLC');
+        expect(res.assistantMessage.content).toContain('[VANCE-0014]');
+        expect(res.assistantMessage.content).toContain('Project Helios');
+        expect(res.assistantMessage.content).toContain('14:22:09');
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    }, 30000);
+
+    it('auto-populates roster from documents, respects allowlist overrides, persists encrypted vault across turns, and enforces Pre-Dispatch Review Gate', async () => {
+      const matter = db.insertMatter({
+        id: 'matter-roster-gate-test',
+        name: 'Scan & Gate Test Matter',
+        clientName: 'Dana Morales',
+        matterNumber: '26-CV-07777',
+        practiceArea: 'general_litigation',
+        jurisdiction: 'Vermont Superior Court',
+        citationStyle: 'The Bluebook (21st Ed.)',
+        folderPath: '~/Matters/26-CV-07777',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+
+      db.insertDocument({
+        id: 'doc-scan-1',
+        matterId: matter.id,
+        title: 'Witness Interview Notes',
+        fileName: 'notes.txt',
+        category: 'EXHIBIT',
+        batesRange: 'EX-0010',
+        pageCount: 1,
+        summary: 'Interview summary.',
+        content: 'Witness Rachel Holloway reported seeing Dana Morales speak with Officer Brian Miller regarding Meridian Corp.',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+
+      const loop = new LegalAgentLoop(db);
+      const scannedRoster = await loop.scanMatterDocumentsForConfidentialRoster(matter.id);
+      expect(
+        scannedRoster.some((e) => e.name.toLowerCase().includes('rachel holloway'))
+      ).toBe(true);
+      expect(
+        scannedRoster.some((e) => e.name.toLowerCase().includes('brian miller'))
+      ).toBe(true);
+
+      // Test allowlist toggle ('Keep Visible')
+      const updatedRoster = [
+        ...scannedRoster,
+        {
+          id: 'allow-meridian',
+          name: 'Meridian Corp',
+          category: 'ORGANIZATION' as const,
+          mode: 'allow' as const,
+          source: 'manual' as const,
+        },
+      ];
+      db.updateMatter({
+        matterId: matter.id,
+        name: matter.name,
+        clientName: matter.clientName,
+        matterNumber: matter.matterNumber,
+        practiceArea: matter.practiceArea,
+        jurisdiction: matter.jurisdiction,
+        citationStyle: matter.citationStyle,
+        folderPath: matter.folderPath,
+        confidentialEntities: updatedRoster,
+      });
+
+      // Enable Pre-Dispatch Review Gate and verify zero external calls + zero persisted messages
+      db.savePrivacyRoutingSettings({ preDispatchReviewEnabled: true });
+      const msgCountBefore = db.listMessages(matter.id).length;
+
+      const preview = await loop.prepareTurnForDispatch({
+        matterId: matter.id,
+        userPrompt: 'Review statement by Rachel Holloway about Meridian Corp and Codename Viper.',
+        extraConfidentialEntities: [
+          {
+            id: 'extra-viper',
+            name: 'Codename Viper',
+            category: 'CONFIDENTIAL_TERM',
+            mode: 'redact',
+            source: 'manual',
+          },
+        ],
+      });
+
+      expect(preview.requiresApproval).toBe(true);
+      expect(preview.scrubbedPrompt).not.toContain('Rachel Holloway');
+      expect(preview.scrubbedPrompt).not.toContain('Codename Viper');
+      expect(preview.scrubbedPrompt).toContain('Meridian Corp'); // Explicitly allowlisted!
+      expect(preview.scrubbedSystemPrompt).not.toContain('Dana Morales');
+      expect(preview.scrubbedSystemPrompt).not.toContain('26-CV-07777');
+      expect(db.listMessages(matter.id).length).toBe(msgCountBefore);
+
+      // Verify encrypted vault persistence keeps consistent placeholder tokens across turns & deletes cleanly on deleteMatter
+      const router = loop.getPrivacyRouter();
+      const t1 = await router.evaluateAndScrub({
+        matter: db.getMatter(matter.id)!,
+        userPrompt: 'Check statement of Rachel Holloway and Officer Brian Miller.',
+      });
+      const t2 = await router.evaluateAndScrub({
+        matter: db.getMatter(matter.id)!,
+        userPrompt: 'Cross-examine Officer Brian Miller before Rachel Holloway.',
+      });
+      expect(t1.vault.getPseudonym('Rachel Holloway')).toBe(t2.vault.getPseudonym('Rachel Holloway'));
+      expect(t1.vault.getPseudonym('Officer Brian Miller')).toBe(t2.vault.getPseudonym('Officer Brian Miller'));
+      expect(db.getMatterPiiVaultCipher(matter.id)).toBeTruthy();
+
+      db.deleteMatter(matter.id);
+      expect(db.getMatterPiiVaultCipher(matter.id)).toBeNull();
+    }, 30000);
   });
 });

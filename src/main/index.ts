@@ -29,6 +29,7 @@ import {
   FolderSyncResult,
   LLMProviderId,
   Matter,
+  MatterConfidentialEntity,
   MatterDocument,
   MatterIssue,
   ParsedDocxPreview,
@@ -269,6 +270,13 @@ function registerIpcHandlers(): void {
       state: AppBootstrapState;
     }> => {
       const result = folderWatcher.syncMatterFolder(payload.matterId);
+      if (result.syncedCount > 0) {
+        try {
+          await agentLoop.scanMatterDocumentsForConfidentialRoster(payload.matterId);
+        } catch (err) {
+          console.error('[ONNX PII] Failed scanning synced matter files:', err);
+        }
+      }
       return {
         result,
         state: buildBootstrapState(),
@@ -323,6 +331,14 @@ function registerIpcHandlers(): void {
           state: buildBootstrapState(),
         });
       });
+
+      if (syncResult.syncedCount > 0) {
+        try {
+          await agentLoop.scanMatterDocumentsForConfidentialRoster(payload.matterId);
+        } catch (err) {
+          console.error('[ONNX PII] Failed scanning picked matter folder:', err);
+        }
+      }
 
       return {
         chosenPath,
@@ -534,6 +550,32 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    'legal:prepare-turn',
+    async (
+      _event,
+      payload: {
+        matterId: string;
+        issueId?: string;
+        userPrompt: string;
+        overrideReviewMode?: AdversarialReviewMode;
+        overridePracticeAreaId?: PracticeAreaId;
+        overridePrimaryProvider?: LLMProviderId;
+        overridePrimaryModel?: string;
+        extraConfidentialEntities?: MatterConfidentialEntity[];
+      }
+    ) => {
+      const effectiveIssueId =
+        payload.issueId !== undefined
+          ? payload.issueId
+          : db.getActiveIssueId(payload.matterId) || undefined;
+      return agentLoop.prepareTurnForDispatch({
+        ...payload,
+        issueId: effectiveIssueId,
+      });
+    }
+  );
+
+  ipcMain.handle(
     'legal:run-turn',
     async (
       _event,
@@ -545,6 +587,7 @@ function registerIpcHandlers(): void {
         overridePracticeAreaId?: PracticeAreaId;
         overridePrimaryProvider?: LLMProviderId;
         overridePrimaryModel?: string;
+        extraConfidentialEntities?: MatterConfidentialEntity[];
       }
     ) => {
       const effectiveIssueId =
@@ -558,6 +601,14 @@ function registerIpcHandlers(): void {
           mainWindow?.webContents.send('legal:agent-progress', progressEvent);
         },
       });
+      return buildBootstrapState();
+    }
+  );
+
+  ipcMain.handle(
+    'legal:scan-matter-roster',
+    async (_event, payload: { matterId: string }) => {
+      await agentLoop.scanMatterDocumentsForConfidentialRoster(payload.matterId);
       return buildBootstrapState();
     }
   );
@@ -683,6 +734,11 @@ function registerIpcHandlers(): void {
         updatedAt: now,
       };
       db.insertDocument(doc);
+      try {
+        await agentLoop.scanMatterDocumentsForConfidentialRoster(payload.matterId);
+      } catch (err) {
+        console.error('[ONNX PII] Failed scanning newly imported document:', err);
+      }
       return buildBootstrapState();
     }
   );

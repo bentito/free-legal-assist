@@ -14,6 +14,7 @@ import {
   LegalMessage,
   LLMProviderId,
   Matter,
+  MatterConfidentialEntity,
   MatterDocument,
   MatterIssue,
   PracticeAreaId,
@@ -201,6 +202,10 @@ export class LegalDatabase {
     return this.storageDir;
   }
 
+  getSecretEncryptor(): SecretEncryptor {
+    return this.encryptor;
+  }
+
   async initialize(): Promise<void> {
     const SQL = await initSqlJs();
     if (fs.existsSync(this.dbFilePath)) {
@@ -232,6 +237,7 @@ export class LegalDatabase {
         jurisdiction TEXT NOT NULL,
         citation_style TEXT NOT NULL,
         folder_path TEXT NOT NULL,
+        confidential_entities_json TEXT,
         settled INTEGER DEFAULT 0,
         settled_at TEXT,
         created_at TEXT NOT NULL,
@@ -452,6 +458,9 @@ export class LegalDatabase {
       if (!mattersCols.includes('settled_at')) {
         this.db.run('ALTER TABLE matters ADD COLUMN settled_at TEXT;');
       }
+      if (!mattersCols.includes('confidential_entities_json')) {
+        this.db.run('ALTER TABLE matters ADD COLUMN confidential_entities_json TEXT;');
+      }
 
       const issuesInfo = this.db.exec('PRAGMA table_info(matter_issues)');
       const issuesCols = issuesInfo[0]?.values?.map((row) => String(row[1])) || [];
@@ -570,11 +579,54 @@ export class LegalDatabase {
   }
 
   // --- Matters ---
+  extractCaptionOpposingParty(
+    matterName: string,
+    clientName: string
+  ): MatterConfidentialEntity | null {
+    const m = /^(.+?)\s+vs?\.?\s+(.+?)$/i.exec((matterName || '').trim());
+    if (!m) return null;
+    const isSovereign = (side: string) =>
+      /^(?:state of\b|commonwealth of\b|people of\b|united states\b|city of\b|town of\b|county of\b|department of\b|in re\b)/i.test(
+        side.trim()
+      );
+    const left = m[1].trim();
+    const right = m[2].trim();
+    const clientLower = (clientName || '').trim().toLowerCase();
+
+    const candidate = [left, right].find((side) => {
+      const s = side.toLowerCase();
+      if (!s || s.length < 3 || isSovereign(side)) return false;
+      if (clientLower && clientLower !== 'client' && (s === clientLower || s.includes(clientLower) || clientLower.includes(s))) {
+        return false;
+      }
+      return true;
+    });
+    if (!candidate) return null;
+    return {
+      id: 'caption-opposing-1',
+      name: candidate,
+      category: 'OPPOSING_PARTY',
+      mode: 'redact',
+      source: 'caption',
+    };
+  }
+
   listMatters(): Matter[] {
     const stmt = this.db.prepare('SELECT * FROM matters ORDER BY updated_at DESC');
     const results: Matter[] = [];
     while (stmt.step()) {
       const row = stmt.getAsObject() as Record<string, unknown>;
+      let confidentialEntities: MatterConfidentialEntity[] | undefined;
+      if (row.confidential_entities_json) {
+        try {
+          const parsed = JSON.parse(String(row.confidential_entities_json));
+          if (Array.isArray(parsed)) {
+            confidentialEntities = parsed as MatterConfidentialEntity[];
+          }
+        } catch {
+          confidentialEntities = undefined;
+        }
+      }
       results.push({
         id: String(row.id),
         name: String(row.name),
@@ -584,6 +636,7 @@ export class LegalDatabase {
         jurisdiction: String(row.jurisdiction),
         citationStyle: String(row.citation_style),
         folderPath: String(row.folder_path),
+        confidentialEntities,
         settled: Boolean(row.settled),
         settledAt: row.settled_at ? String(row.settled_at) : undefined,
         createdAt: String(row.created_at),
@@ -600,26 +653,50 @@ export class LegalDatabase {
   }
 
   insertMatter(matter: Matter, flush = true): Matter {
+    const existingRoster = Array.isArray(matter.confidentialEntities)
+      ? [...matter.confidentialEntities]
+      : [];
+    const captionEntity = this.extractCaptionOpposingParty(
+      matter.name,
+      matter.clientName
+    );
+    if (
+      captionEntity &&
+      !existingRoster.some(
+        (e) => e.name.trim().toLowerCase() === captionEntity.name.trim().toLowerCase()
+      )
+    ) {
+      existingRoster.push(captionEntity);
+    }
+
+    const toStore: Matter = {
+      ...matter,
+      ...(existingRoster.length > 0 ? { confidentialEntities: existingRoster } : {}),
+    };
+
     this.db.run(
-      `INSERT OR REPLACE INTO matters (id, name, client_name, matter_number, practice_area, jurisdiction, citation_style, folder_path, settled, settled_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO matters (id, name, client_name, matter_number, practice_area, jurisdiction, citation_style, folder_path, confidential_entities_json, settled, settled_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        matter.id,
-        matter.name,
-        matter.clientName,
-        matter.matterNumber,
-        matter.practiceArea,
-        matter.jurisdiction,
-        matter.citationStyle,
-        matter.folderPath,
-        matter.settled ? 1 : 0,
-        matter.settledAt ?? null,
-        matter.createdAt,
-        matter.updatedAt,
+        toStore.id,
+        toStore.name,
+        toStore.clientName,
+        toStore.matterNumber,
+        toStore.practiceArea,
+        toStore.jurisdiction,
+        toStore.citationStyle,
+        toStore.folderPath,
+        toStore.confidentialEntities && toStore.confidentialEntities.length > 0
+          ? JSON.stringify(toStore.confidentialEntities)
+          : null,
+        toStore.settled ? 1 : 0,
+        toStore.settledAt ?? null,
+        toStore.createdAt,
+        toStore.updatedAt,
       ]
     );
     if (flush) this.persist();
-    return matter;
+    return toStore;
   }
 
   updateMatter(payload: UpdateMatterPayload): Matter | null {
@@ -635,6 +712,10 @@ export class LegalDatabase {
       jurisdiction: payload.jurisdiction.trim() || existing.jurisdiction,
       citationStyle: payload.citationStyle.trim() || existing.citationStyle,
       folderPath: payload.folderPath.trim() || existing.folderPath,
+      confidentialEntities:
+        payload.confidentialEntities !== undefined
+          ? payload.confidentialEntities
+          : existing.confidentialEntities,
       settled: isSettled,
       settledAt:
         payload.settled === true
@@ -645,6 +726,21 @@ export class LegalDatabase {
       updatedAt: new Date().toISOString(),
     };
     return this.insertMatter(updated, true);
+  }
+
+  getMatterPiiVaultCipher(matterId: string): string | null {
+    return this.getKeyValue<string>(`matter_pii_vault_${matterId}`);
+  }
+
+  saveMatterPiiVaultCipher(matterId: string, cipher: string, flush = true): void {
+    this.setKeyValue(`matter_pii_vault_${matterId}`, cipher, flush);
+  }
+
+  deleteMatterPiiVault(matterId: string, flush = true): void {
+    this.db.run('DELETE FROM key_value_settings WHERE key = ?', [
+      `matter_pii_vault_${matterId}`,
+    ]);
+    if (flush) this.persist();
   }
 
   setMatterSettled(matterId: string, settled: boolean): Matter | null {
@@ -692,6 +788,10 @@ export class LegalDatabase {
     this.db.run('DELETE FROM document_versions WHERE matter_id = ?', [matterId]);
     this.db.run('DELETE FROM documents WHERE matter_id = ?', [matterId]);
     this.db.run('DELETE FROM chronology_facts WHERE matter_id = ?', [matterId]);
+    this.db.run('DELETE FROM routing_debug_logs WHERE matter_id = ?', [matterId]);
+    this.db.run('DELETE FROM key_value_settings WHERE key = ?', [
+      `matter_pii_vault_${matterId}`,
+    ]);
     this.db.run('DELETE FROM matters WHERE id = ?', [matterId]);
 
     const remaining = this.listMatters();
@@ -2319,39 +2419,66 @@ export class LegalDatabase {
       policyMode: 'smart_routing',
       debugModeEnabled: false,
       preDispatchReviewEnabled: false,
-      preferDirectMLorCoreML: true,
     };
-    const stored =
-      this.getKeyValue<PrivacyRoutingSettings>('privacy_routing_settings') ??
-      defaultSettings;
-    const migratedProv = stored.economyModelProvider
-      ? migrateLegacyDirectProviderId(stored.economyModelProvider)
-      : stored.economyModelProvider;
-    const migratedModel = stored.economyModel
-      ? migrateRetiredModelId(stored.economyModel) || stored.economyModel
-      : stored.economyModel;
+    const rawStored = this.getKeyValue<
+      Omit<PrivacyRoutingSettings, 'policyMode'> & {
+        policyMode?: string;
+        localSlmEndpoint?: string;
+        preferDirectMLorCoreML?: boolean;
+      }
+    >('privacy_routing_settings');
+    if (!rawStored) return defaultSettings;
+
+    const legacyAirGapped = rawStored.policyMode === 'local_only_airgapped';
+    const hasLegacySlm = rawStored.localSlmEndpoint !== undefined;
+    const normalizedPolicyMode =
+      rawStored.policyMode === 'force_frontier' ? 'force_frontier' : 'smart_routing';
+
+    const migratedProv = rawStored.economyModelProvider
+      ? migrateLegacyDirectProviderId(rawStored.economyModelProvider)
+      : rawStored.economyModelProvider;
+    const migratedModel = rawStored.economyModel
+      ? migrateRetiredModelId(rawStored.economyModel) || rawStored.economyModel
+      : rawStored.economyModel;
+
+    const cleaned: PrivacyRoutingSettings = {
+      policyMode: normalizedPolicyMode,
+      debugModeEnabled: Boolean(rawStored.debugModeEnabled),
+      preDispatchReviewEnabled: Boolean(rawStored.preDispatchReviewEnabled),
+      ...(migratedProv ? { economyModelProvider: migratedProv } : {}),
+      ...(migratedModel ? { economyModel: migratedModel } : {}),
+    };
+
     if (
-      migratedProv !== stored.economyModelProvider ||
-      migratedModel !== stored.economyModel
+      legacyAirGapped ||
+      hasLegacySlm ||
+      migratedProv !== rawStored.economyModelProvider ||
+      migratedModel !== rawStored.economyModel
     ) {
-      const updated: PrivacyRoutingSettings = {
-        ...stored,
-        ...(migratedProv ? { economyModelProvider: migratedProv } : {}),
-        ...(migratedModel ? { economyModel: migratedModel } : {}),
-      };
-      this.setKeyValue('privacy_routing_settings', updated, true);
-      return updated;
+      this.setKeyValue('privacy_routing_settings', cleaned, true);
     }
-    return stored;
+    return cleaned;
   }
 
   savePrivacyRoutingSettings(
-    updated: Partial<PrivacyRoutingSettings>
+    updated: Partial<PrivacyRoutingSettings> & { policyMode?: string }
   ): PrivacyRoutingSettings {
     const current = this.getPrivacyRoutingSettings();
+    const incomingPolicy =
+      updated.policyMode === 'force_frontier'
+        ? 'force_frontier'
+        : updated.policyMode === 'smart_routing' || updated.policyMode === 'local_only_airgapped'
+          ? 'smart_routing'
+          : current.policyMode;
     const merged: PrivacyRoutingSettings = {
       ...current,
-      ...updated,
+      ...(updated.debugModeEnabled !== undefined
+        ? { debugModeEnabled: updated.debugModeEnabled }
+        : {}),
+      ...(updated.preDispatchReviewEnabled !== undefined
+        ? { preDispatchReviewEnabled: updated.preDispatchReviewEnabled }
+        : {}),
+      policyMode: incomingPolicy,
       ...(updated.economyModelProvider !== undefined
         ? {
             economyModelProvider: migrateLegacyDirectProviderId(

@@ -8,6 +8,11 @@ files:
   - dist/**/*
   - dist-electron/**/*
   - package.json
+asarUnpack:
+  - "**/node_modules/onnxruntime-node/**/*"
+extraResources:
+  - from: resources/models/bert-small-pii-detection-int8
+    to: models/bert-small-pii-detection-int8
 mac:
   category: public.app-category.productivity
   extendInfo:
