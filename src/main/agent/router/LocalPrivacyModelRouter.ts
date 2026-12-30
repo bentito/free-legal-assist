@@ -1,7 +1,8 @@
 import {
+  AssembledPromptPreview,
   LLMProviderId,
   Matter,
-  PrivacyRoutingSettings,
+  MatterConfidentialEntity,
   RouteTier,
   RoutingDecisionLog,
 } from '../../../shared/types';
@@ -9,12 +10,17 @@ import { LegalDatabase } from '../../db/database';
 import { AncillaryModelManager } from '../providers/AncillaryModelManager';
 import { OnnxPiiClassifier } from './OnnxPiiClassifier';
 import { OnnxRouterEngine } from './OnnxRouterEngine';
-import { PiiScrubberVault } from './PiiScrubberVault';
+import { MatterRosterEntity, PiiScrubberVault } from './PiiScrubberVault';
 import { RoutingDebugLogger } from './RoutingDebugLogger';
 
 export interface RoutingEvaluationResult {
   scrubbedPrompt: string;
   scrubbedCorpus: string;
+  scrubbedSystemPrompts?: {
+    primarySystemPrompt: string;
+    citationAuditorSystemPrompt: string;
+    opposingCounselSystemPrompt: string;
+  };
   vault: PiiScrubberVault;
   decisionLog: RoutingDecisionLog;
   selectedTier: RouteTier;
@@ -27,83 +33,152 @@ export class LocalPrivacyModelRouter {
   private piiClassifier: OnnxPiiClassifier;
   private debugLogger: RoutingDebugLogger;
 
-  constructor(private db: LegalDatabase) {
+  constructor(private db: LegalDatabase, piiClassifier?: OnnxPiiClassifier) {
     this.routerEngine = new OnnxRouterEngine();
-    this.piiClassifier = new OnnxPiiClassifier();
+    this.piiClassifier = piiClassifier ?? new OnnxPiiClassifier();
     this.debugLogger = new RoutingDebugLogger(db);
   }
 
+  public getPiiClassifier(): OnnxPiiClassifier {
+    return this.piiClassifier;
+  }
+
   /**
-   * Evaluates an agent turn, strips outbound PII with the vault,
-   * classifies complexity, resolves the target route tier, and logs decision telemetry.
+   * Evaluates an agent turn, runs the pinned fail-closed ONNX PII engine + vault
+   * across prompt, discovery excerpts, filenames, custom Bates prefixes, and all
+   * system prompts, resolves the target routing tier, and optionally persists the
+   * encrypted matter vault and routing audit log.
    */
   public async evaluateAndScrub(params: {
     matter: Matter;
     userPrompt: string;
     corpusExcerpts?: string;
+    systemPrompts?: Pick<
+      AssembledPromptPreview,
+      'primarySystemPrompt' | 'citationAuditorSystemPrompt' | 'opposingCounselSystemPrompt'
+    >;
+    documentFilenames?: string[];
+    extraConfidentialEntities?: MatterConfidentialEntity[];
     turnNumber?: number;
     overrideProvider?: LLMProviderId;
     overrideModel?: string;
+    persistLog?: boolean;
   }): Promise<RoutingEvaluationResult> {
     const {
       matter,
       userPrompt,
       corpusExcerpts = '',
+      systemPrompts,
+      documentFilenames = [],
+      extraConfidentialEntities = [],
       turnNumber = 1,
       overrideProvider,
       overrideModel,
+      persistLog = true,
     } = params;
 
     const settings = this.db.getPrivacyRoutingSettings();
-    const vault = new PiiScrubberVault();
+    const vault = new PiiScrubberVault(this.db.getSecretEncryptor());
 
-    // 1. Pre-register active Matter roster (client, docket)
-    vault.registerMatterRoster(matter);
-
-    // 2. Extract contextual entities (officers, judges) from prompt and corpus
-    const contextualEntities = await this.piiClassifier.extractContextualEntities(
-      `${userPrompt}\n${corpusExcerpts}`
-    );
-    for (const ent of contextualEntities) {
-      vault.registerMatterRoster(matter, [ent]);
+    // 0. Restore persistent per-matter encrypted pseudonym vault for consistent tags across turns
+    const existingVaultCipher = this.db.getMatterPiiVaultCipher(matter.id);
+    if (existingVaultCipher) {
+      try {
+        vault.importVaultDecrypted(existingVaultCipher);
+      } catch {
+        // Rebuild cleanly if legacy cipher is unreadable
+      }
     }
 
-    // 3. Bidirectional PII stripping pass across both prompt and retrieved discovery corpus
+    // 1. Pre-register active Matter roster, caption opposing party, workspace path, custom/ad-hoc terms & filenames
+    const extraAllowNames: string[] = [];
+    const extraRosterEntries: MatterRosterEntity[] = [];
+    for (const entity of extraConfidentialEntities) {
+      if (entity.mode === 'allow') {
+        if (entity.name?.trim()) {
+          extraAllowNames.push(entity.name);
+        }
+        continue;
+      }
+      extraRosterEntries.push({
+        name: entity.name,
+        category: entity.category,
+        tokenPrefix: PiiScrubberVault.tokenPrefixForCategory(entity.category),
+      });
+    }
+    vault.registerMatterRoster(matter, extraRosterEntries);
+    if (extraAllowNames.length > 0) {
+      vault.registerAllowlist(extraAllowNames);
+    }
+    vault.registerDocumentFilenames(documentFilenames);
+
+    // 2. Fail-closed pinned ONNX PII pass across prompt, corpus, and ALL system prompts
+    const scanText = [
+      userPrompt,
+      corpusExcerpts,
+      systemPrompts?.primarySystemPrompt || '',
+      systemPrompts?.citationAuditorSystemPrompt || '',
+      systemPrompts?.opposingCounselSystemPrompt || '',
+    ].join('\n');
+    const allowlist = vault.getAllowlistSet();
+    const contextualEntities = await this.piiClassifier.extractContextualEntities(
+      scanText,
+      { allowlist }
+    );
+    if (contextualEntities.length > 0) {
+      vault.registerMatterRoster(matter, contextualEntities);
+    }
+
+    // 3. Anti-mosaic bidirectional scrubbing pass across prompt, discovery excerpts, and ALL system prompts
     const scrubbedPromptResult = vault.scrub(userPrompt);
     const scrubbedCorpusResult = vault.scrub(corpusExcerpts);
+    const scrubbedSystemPrompts = systemPrompts
+      ? {
+          primarySystemPrompt: vault.scrub(systemPrompts.primarySystemPrompt).scrubbedText,
+          citationAuditorSystemPrompt: vault.scrub(systemPrompts.citationAuditorSystemPrompt)
+            .scrubbedText,
+          opposingCounselSystemPrompt: vault.scrub(systemPrompts.opposingCounselSystemPrompt)
+            .scrubbedText,
+        }
+      : undefined;
+
+    // 4. Fail-closed outbound leak assertion across all scrubbed surfaces
+    vault.assertNoLeaks([
+      scrubbedPromptResult.scrubbedText,
+      scrubbedCorpusResult.scrubbedText,
+      ...(scrubbedSystemPrompts
+        ? [
+            scrubbedSystemPrompts.primarySystemPrompt,
+            scrubbedSystemPrompts.citationAuditorSystemPrompt,
+            scrubbedSystemPrompts.opposingCounselSystemPrompt,
+          ]
+        : []),
+    ]);
+
     const combinedPiiAudit = vault.buildCombinedAudit(
       scrubbedPromptResult.scrubbedText,
-      scrubbedCorpusResult.scrubbedText
+      scrubbedCorpusResult.scrubbedText,
+      scrubbedSystemPrompts?.primarySystemPrompt
     );
 
-    // 4. Token metrics estimation (~4 characters per token)
+    // 5. Token metrics estimation (~4 characters per token)
     const rawPromptLength = userPrompt.length;
     const corpusExcerptTokens = Math.ceil(corpusExcerpts.length / 4);
     const totalInputTokens = Math.ceil((userPrompt.length + corpusExcerpts.length) / 4);
 
-    // 5. Complexity classification & intent inference
-    const isAirGapped =
-      settings.policyMode === 'local_only_airgapped' ||
-      matter.jurisdiction.toLowerCase().includes('air-gapped') ||
-      matter.folderPath.toLowerCase().includes('airgap');
-
+    // 6. Deterministic complexity classification (ONNX is PII-only)
     const classification = await this.routerEngine.classify({
       userPrompt,
       corpusExcerpt: corpusExcerpts,
-      isAirGappedMatter: isAirGapped,
     });
 
-    // 6. Policy resolution
+    // 7. Policy resolution
     let selectedTier: RouteTier = classification.recommendedTier;
     if (settings.policyMode === 'force_frontier') {
       selectedTier = 'FRONTIER_REASONING';
-    } else if (settings.policyMode === 'local_only_airgapped' || isAirGapped) {
-      selectedTier = 'LOCAL_PRIVATE';
     }
 
-    // 7. Resolve target model & provider
-    // Note: The main model choice is 100% up to the user for frontier tasks.
-    // Ancillary checker models (e.g. low-cost economy for citation formatting) are resolved dynamically.
+    // 8. Resolve target model & provider
     const advConfig = this.db.getAdversarialConfig();
     let selectedModel = overrideModel || advConfig.primaryModel;
     let selectedProvider: LLMProviderId | undefined = overrideProvider || advConfig.primaryProvider;
@@ -113,34 +188,23 @@ export class LocalPrivacyModelRouter {
       const economyResolution = ancillaryManager.resolveWorkingEconomyModel(selectedProvider);
       selectedModel = economyResolution.modelId;
       selectedProvider = economyResolution.providerId;
-    } else if (selectedTier === 'LOCAL_PRIVATE') {
-      selectedModel = 'local-legal-engine';
-      selectedProvider = 'legal-simulator';
     }
 
-    // 8. Cost estimation
-    // Frontier baseline: ~$0.015 / 1k tokens
+    // 9. Cost estimation
     const frontierRatePer1k = 0.015;
     const economyRatePer1k = 0.002;
-
     const frontierBaselineCostUSD = Number(
       ((totalInputTokens / 1000) * frontierRatePer1k).toFixed(4)
     );
-
-    let selectedModelCostUSD = frontierBaselineCostUSD;
-    if (selectedTier === 'FAST_ECONOMY') {
-      selectedModelCostUSD = Number(
-        ((totalInputTokens / 1000) * economyRatePer1k).toFixed(4)
-      );
-    } else if (selectedTier === 'LOCAL_PRIVATE') {
-      selectedModelCostUSD = 0.0;
-    }
-
+    const selectedModelCostUSD =
+      selectedTier === 'FAST_ECONOMY'
+        ? Number(((totalInputTokens / 1000) * economyRatePer1k).toFixed(4))
+        : frontierBaselineCostUSD;
     const estimatedSavingsUSD = Number(
       Math.max(0, frontierBaselineCostUSD - selectedModelCostUSD).toFixed(4)
     );
 
-    // 9. Structured Decision Log
+    // 10. Structured Decision Log
     const decisionLog: RoutingDecisionLog = {
       id: `route-evt-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`,
       timestamp: new Date().toISOString(),
@@ -167,12 +231,16 @@ export class LocalPrivacyModelRouter {
       piiAudit: combinedPiiAudit,
     };
 
-    // 10. Record decision telemetry to SQLite & JSONL
-    await this.debugLogger.logDecision(decisionLog);
+    // 11. Persist encrypted per-matter vault & routing log on real dispatch (not during preview/prepare)
+    if (persistLog) {
+      this.db.saveMatterPiiVaultCipher(matter.id, vault.exportVaultEncrypted());
+      await this.debugLogger.logDecision(decisionLog);
+    }
 
     return {
       scrubbedPrompt: scrubbedPromptResult.scrubbedText,
       scrubbedCorpus: scrubbedCorpusResult.scrubbedText,
+      scrubbedSystemPrompts,
       vault,
       decisionLog,
       selectedTier,
@@ -181,9 +249,6 @@ export class LocalPrivacyModelRouter {
     };
   }
 
-  /**
-   * Rehydrates a text payload, restoring all pseudonym tokens back to original names and dockets.
-   */
   public rehydrate(text: string, vault: PiiScrubberVault): string {
     return vault.rehydrate(text);
   }

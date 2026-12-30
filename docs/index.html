@@ -949,18 +949,14 @@
                       </p>
                     </div>
 
-                    <div id="tour-settings-privacy-panel" class="hidden grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div id="tour-settings-privacy-panel" class="hidden grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <div class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/40 space-y-1">
                         <div class="font-semibold text-amber-300">Dynamic Smart Routing</div>
-                        <p class="text-[10.5px] text-slate-300">ONNX complexity triage + full local PII scrubbing before cloud dispatch.</p>
+                        <p class="text-[10.5px] text-slate-300">Local complexity triage + built-in on-device PII redaction before cloud dispatch.</p>
                       </div>
                       <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
                         <div class="font-semibold text-indigo-300">Force Frontier Reasoning</div>
-                        <p class="text-[10.5px] text-slate-400">Routes every turn to top frontier models while masking client PII locally.</p>
-                      </div>
-                      <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-                        <div class="font-semibold text-cyan-300">Strict Local-Only (Air-Gapped)</div>
-                        <p class="text-[10.5px] text-slate-400">Zero external network calls; runs 100% on-device.</p>
+                        <p class="text-[10.5px] text-slate-400">Routes every turn to top frontier models while masking client identities and case fingerprints locally.</p>
                       </div>
                     </div>
                   </div>
@@ -1490,7 +1486,7 @@
             cardPlacement: 'bottom-corner-right',
           },
           {
-            text: 'Privacy & Routing Policies: Choose between Dynamic Smart Routing (ONNX complexity triage), Force Frontier Reasoning, or Strict Local-Only (Air-Gapped) execution.',
+            text: 'Privacy & Routing Policies: Choose between Dynamic Smart Routing (local complexity triage) and Force Frontier Reasoning, with built-in on-device PII redaction and an optional Pre-Dispatch Review Gate.',
             targetSelector: '#tour-settings-privacy-panel',
             openDialog: 'settings',
             settingsTab: 'privacy_routing',

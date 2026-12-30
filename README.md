@@ -59,7 +59,7 @@ Chatbots generate single-shot conversational replies from memory. By contrast, *
 | **Reviewing Revisions** | Forces you to copy-paste blocks of text back and forth | Built-in **Redline & Document Editor** shows exact additions and deletions side by side |
 | **Local Court & Practice Rules** | Defaults to generic or federal summaries | Tailored **Practitioner Profiles** for your specific jurisdiction, court rules, and citation format |
 | **Client Confidentiality** | Stored in consumer browser history and cloud tabs | **Local-First**: Your matters, exhibits, and drafts live on your computer, with automatic client-name scrubbing |
-| **Cost** | Expensive per-seat enterprise legal tech contracts | Free and open-source—use your own AI accounts or run local models on your machine |
+| **Cost** | Expensive per-seat enterprise legal tech contracts | Free and open-source—bring your own AI agent accounts (Codex, Claude Code, Antigravity) |
 
 ---
 
@@ -80,7 +80,7 @@ Review your work product in a dedicated document pane. Toggle between the initia
 Every court has its own rules, constitutional doctrines, and citation habits. LexHarness lets you select or customize **Practitioner Profiles**—defining your governing forum, citation manual, and practice focus (such as criminal defense motions to suppress, civil litigation, contract review, or discovery analysis) so you never have to re-explain your local rules in every prompt.
 
 ### 5. Protect Client Privilege
-Your case database and documents stay on your computer. Before a question is sent to an external AI model, LexHarness can automatically replace client and party names with neutral placeholders and restore them locally when the draft returns. See our [Security & Confidentiality Policy](SECURITY.md) for details.
+Your case database and documents stay on your computer. Before a question, system instruction, or exhibit excerpt is sent to a connected AI agent, LexHarness runs a built-in, fail-closed on-device PII redaction engine to replace client names, opposing parties, private organizations, dockets, identifying dates, locations, dollar figures, and custom Bates prefixes with neutral placeholders—and restores them locally when the draft returns. Enable the **Pre-Dispatch Review Gate** in Settings to inspect the exact redacted payload before it leaves your computer. See our [Security & Confidentiality Policy](SECURITY.md) for details.
 
 ---
 

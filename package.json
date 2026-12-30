@@ -9,17 +9,21 @@
     "dev": "concurrently -k \"vite\" \"wait-on http://localhost:5173 && cross-env NODE_ENV=development electron .\"",
     "build:renderer": "vite build",
     "build:electron": "tsc -p tsconfig.node.json",
-    "build": "npm run build:renderer && npm run build:electron",
+    "fetch:pii-model": "node scripts/fetch-pii-model.mjs",
+    "postinstall": "node scripts/fetch-pii-model.mjs",
+    "build": "npm run fetch:pii-model && npm run build:renderer && npm run build:electron",
     "start": "npm run build && electron .",
     "package:mac": "npm run build && electron-builder --mac --dir",
     "dist:mac": "npm run build && electron-builder --mac",
     "dist:win": "npm run build && electron-builder --win",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit",
+    "pretest": "node scripts/fetch-pii-model.mjs",
     "test": "vitest run"
   },
   "dependencies": {
     "electron-updater": "^6.8.11",
     "lucide-react": "^0.468.0",
+    "onnxruntime-node": "^1.31.1",
     "sql.js": "^1.12.0"
   },
   "devDependencies": {

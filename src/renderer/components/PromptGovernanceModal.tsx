@@ -810,7 +810,7 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                   <span>Privacy & Local Routing</span>
                 </div>
                 <div className="text-[10px] opacity-75 truncate max-w-[170px]">
-                  ONNX Router & PII Gateway
+                  Local Redaction & Smart Routing
                 </div>
               </div>
             </button>
@@ -4128,11 +4128,10 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                 <div>
                   <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
                     <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                    <span>Embedded Privacy Model Router & PII Gateway</span>
+                    <span>Local Privacy Shield & Smart Routing</span>
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Embedded ONNX runtime strips confidential client identifiers and dockets before cloud dispatch,
-                    triages queries to economy models to save up to 85% in API costs, and restores real names locally.
+                    Built-in, fail-closed on-device PII detection replaces client names, opposing parties, witnesses, private organizations, local paths, filenames, custom Bates prefixes, dockets, identifying calendar dates, addresses, and dollar figures with neutral tags before cloud dispatch—and restores them locally.
                   </p>
                 </div>
 
@@ -4141,7 +4140,7 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                   <div className="text-xs font-semibold text-slate-200">
                     Routing Policy Mode (Always-On Default)
                   </div>
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <button
                       type="button"
                       onClick={() => onSavePrivacyRoutingSettings?.({ policyMode: 'smart_routing' })}
@@ -4160,7 +4159,7 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                         </span>
                       </div>
                       <p className="text-[11px] text-slate-400 leading-relaxed">
-                        Embedded ONNX classifier evaluates legal complexity. Routes single-statute and citation queries to economy models (~75% savings) and escalates constitutional motions to frontier models.
+                        Local complexity rules evaluate each legal task. Routes routine citation and procedural checks to economy models and escalates substantive motions and briefs to frontier models.
                       </p>
                     </button>
 
@@ -4179,27 +4178,7 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                         </span>
                       </div>
                       <p className="text-[11px] text-slate-400 leading-relaxed">
-                        Bypasses economy tier, dispatching all queries directly to top frontier models while retaining full local PII scrubbing, Bates protection, and reversible pseudonymization.
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => onSavePrivacyRoutingSettings?.({ policyMode: 'local_only_airgapped' })}
-                      className={`p-4 rounded-xl border text-left transition ${
-                        privacyRoutingSettings?.policyMode === 'local_only_airgapped'
-                          ? 'bg-amber-500/10 border-amber-500/50 shadow-md ring-1 ring-amber-500/30'
-                          : 'bg-slate-900 border-slate-800 hover:border-slate-700'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="text-xs font-semibold text-cyan-300">
-                          Strict Local-Only (Air-Gapped)
-                        </span>
-                        <Lock className="w-3.5 h-3.5 text-cyan-400" />
-                      </div>
-                      <p className="text-[11px] text-slate-400 leading-relaxed">
-                        Completely disables external API/cloud network calls. Fulfills drafting and review strictly on-device using local matter corpus and embedded engine.
+                        Bypasses economy tier, dispatching all queries directly to your chosen frontier model while retaining full fail-closed local PII redaction, citation shielding, and reversible tagging.
                       </p>
                     </button>
                   </div>
@@ -4208,7 +4187,7 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                 {/* Governance Toggles */}
                 <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-4">
                   <div className="text-xs font-semibold text-slate-200">
-                    Decision Telemetry & Compliance Controls
+                    Audit & Pre-Dispatch Controls
                   </div>
 
                   <div className="space-y-3">
@@ -4223,10 +4202,10 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                       />
                       <div>
                         <div className="text-xs font-semibold text-slate-200">
-                          Routing Decision Debug Mode (Inspector Drawer)
+                          Routing & Redaction Inspector Drawer
                         </div>
                         <div className="text-[11px] text-slate-400">
-                          Surfaces real-time decision logits, ONNX complexity scores, scrubbed PII audits, and cost savings telemetry directly below the prompt composer. Shortcut: Cmd+Shift+D.
+                          Surfaces routing decisions, complexity scores, redacted identifier tables, and cost estimates directly below the prompt composer. Shortcut: Cmd+Shift+D.
                         </div>
                       </div>
                     </label>
@@ -4245,7 +4224,7 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                           Pre-Dispatch Review Gate
                         </div>
                         <div className="text-[11px] text-slate-400">
-                          Requires explicit attorney confirmation of the scrubbed payload and pseudonym table before transmitting tokens outside the local machine.
+                          Requires explicit attorney confirmation of the exact redacted prompt, system instructions, and tag table before transmitting anything outside this computer.
                         </div>
                       </div>
                     </label>
@@ -4256,10 +4235,10 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                 <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-4">
                   <div>
                     <div className="text-xs font-semibold text-slate-200">
-                      Audit Telemetry Export & Compliance Verification
+                      Compliance Audit Export
                     </div>
                     <div className="text-[11px] text-slate-400">
-                      Export a sanitized diagnostic bundle of routing decisions and PII masking audits to verify ethics compliance or submit diagnostic reports.
+                      Export a sanitized bundle of routing decisions and redaction audits to verify ethics compliance or review confidentiality logs.
                     </div>
                   </div>
                   <div className="flex items-center gap-2">

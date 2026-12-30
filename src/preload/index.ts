@@ -16,9 +16,11 @@ import {
   ExportDocxPayload,
   FolderSyncResult,
   LLMProviderId,
+  MatterConfidentialEntity,
   ParsedDocxPreview,
   PracticeAreaId,
   PractitionerProfileId,
+  PreDispatchReviewPayload,
   PrivacyRoutingSettings,
   RoutingDecisionLog,
   SystemPromptSettings,
@@ -52,6 +54,16 @@ export interface LexHarnessBridge {
   selectPractitionerProfile(
     profileId: PractitionerProfileId
   ): Promise<AppBootstrapState>;
+  prepareTurn(payload: {
+    matterId: string;
+    issueId?: string;
+    userPrompt: string;
+    overrideReviewMode?: AdversarialReviewMode;
+    overridePracticeAreaId?: PracticeAreaId;
+    overridePrimaryProvider?: LLMProviderId;
+    overridePrimaryModel?: string;
+    extraConfidentialEntities?: MatterConfidentialEntity[];
+  }): Promise<PreDispatchReviewPayload>;
   runTurn(payload: {
     matterId: string;
     issueId?: string;
@@ -60,7 +72,9 @@ export interface LexHarnessBridge {
     overridePracticeAreaId?: PracticeAreaId;
     overridePrimaryProvider?: LLMProviderId;
     overridePrimaryModel?: string;
+    extraConfidentialEntities?: MatterConfidentialEntity[];
   }): Promise<AppBootstrapState>;
+  scanMatterRoster(payload: { matterId: string }): Promise<AppBootstrapState>;
   syncMatterFolder(payload: { matterId: string }): Promise<{
     result: FolderSyncResult;
     state: AppBootstrapState;
@@ -262,7 +276,9 @@ const bridge: LexHarnessBridge = {
     ipcRenderer.invoke('legal:update-matter-jurisdiction', payload),
   selectPractitionerProfile: (profileId) =>
     ipcRenderer.invoke('legal:select-practitioner-profile', profileId),
+  prepareTurn: (payload) => ipcRenderer.invoke('legal:prepare-turn', payload),
   runTurn: (payload) => ipcRenderer.invoke('legal:run-turn', payload),
+  scanMatterRoster: (payload) => ipcRenderer.invoke('legal:scan-matter-roster', payload),
   syncMatterFolder: (payload) =>
     ipcRenderer.invoke('legal:sync-matter-folder', payload),
   pickMatterFolder: (payload) =>
