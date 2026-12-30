@@ -1102,11 +1102,24 @@ describe('Phase 2 Item 7: LocalPrivacyModelRouter, PiiScrubberVault & RoutingDeb
       expect(preview.scrubbedCitationAuditorSystemPrompt).not.toContain('Sofia Navarro');
       expect(preview.scrubbedOpposingCounselSystemPrompt).toBeDefined();
 
-      // 4. Live revision pass scrubs fallback critic objections cleanly (critic returns malformed JSON -> deterministic objection mentions raw matter/client info)
+      // 4. Live revision pass scrubs structured critic objections cleanly (critic returns valid JSON REVISE containing raw matter/client info)
       db.saveProviderCredential({ providerId: 'claude-cli', apiKey: 'sk-ant-test-rev' });
       db.saveProviderCredential({ providerId: 'agy-acp', apiKey: 'test-agy-rev' });
       db.saveProviderCredential({ providerId: 'codex-cli', apiKey: 'sk-openai-test-rev' });
 
+      const criticReviseJson = JSON.stringify({
+        verdict: 'REVISE',
+        severity: 'MEDIUM',
+        objections: [
+          {
+            category: 'RECORD_MISMATCH',
+            location: 'Statement of Facts — Alice Rivera v. Northwind LLC',
+            critique: 'Draft omits Harborline Inc notice.',
+            requiredFix: 'Add exhibit pinpoint for Alice Rivera and Harborline Inc.',
+          },
+        ],
+        dissentingConsiderations: '',
+      });
       const capturedRevBodies: string[] = [];
       let anthropicCalls = 0;
       const origFetch = globalThis.fetch;
@@ -1115,6 +1128,14 @@ describe('Phase 2 Item 7: LocalPrivacyModelRouter, PiiScrubberVault & RoutingDeb
         const bodyStr = String(init?.body || '');
         if (url.includes('anthropic')) {
           anthropicCalls++;
+          if (bodyStr.includes('PRIMARY MODEL CANDIDATE OUTPUT')) {
+            return new Response(
+              JSON.stringify({
+                content: [{ type: 'text', text: criticReviseJson }],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
           if (bodyStr.includes('MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE')) {
             capturedRevBodies.push(bodyStr);
           }
@@ -1125,11 +1146,10 @@ describe('Phase 2 Item 7: LocalPrivacyModelRouter, PiiScrubberVault & RoutingDeb
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
-        // Malformed JSON triggers deterministic fallback critic objection referencing raw matter name/title
         return new Response(
           JSON.stringify({
-            candidates: [{ content: { parts: [{ text: 'not valid json' }] } }],
-            choices: [{ message: { content: 'not valid json' } }],
+            candidates: [{ content: { parts: [{ text: criticReviseJson }] } }],
+            choices: [{ message: { content: criticReviseJson } }],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );

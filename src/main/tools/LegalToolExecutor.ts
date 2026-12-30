@@ -4,9 +4,14 @@ import {
   DocumentVersion,
   ToolCallRecord,
 } from '../../shared/types';
+import { CitationVerifier } from './CitationVerifier';
 
 export class LegalToolExecutor {
-  constructor(private db: LegalDatabase) {}
+  private citationVerifier: CitationVerifier;
+
+  constructor(private db: LegalDatabase, citationVerifier?: CitationVerifier) {
+    this.citationVerifier = citationVerifier ?? new CitationVerifier(db);
+  }
 
   async executeTool(
     matterId: string,
@@ -92,19 +97,20 @@ export class LegalToolExecutor {
         }
 
         case 'verify_citation_lookup': {
-          const citation = String(args.citation || '').trim();
-          const docs = this.db.listDocuments(matterId);
-          const authorityDocs = docs.filter((d) => d.category === 'STATUTE_AUTHORITY');
-          const localMatch = authorityDocs.find((d) =>
-            d.content.toLowerCase().includes(citation.split(',')[0].toLowerCase())
-          );
+          const textToVerify = String(args.draftText || args.citation || '').trim();
+          if (!textToVerify) {
+            resultSummary = 'No citation text provided for verification.';
+            rawOutput = 'Status: UNVERIFIED — Empty citation lookup input.';
+            break;
+          }
 
-          if (localMatch) {
-            resultSummary = `Verified legal authority "${citation}" against matter authority compendium (${localMatch.batesRange}).`;
-            rawOutput = `### VERIFIED AUTHORITY COMPENDIUM [${localMatch.batesRange}]\n${localMatch.content}`;
+          const verification = await this.citationVerifier.verifyText(matterId, textToVerify);
+          if (verification.entries.length === 0) {
+            resultSummary = `Checked "${textToVerify.slice(0, 80)}": no recognized legal citation format found — unverified.`;
+            rawOutput = `Authority input: ${textToVerify}\nStatus: OFFLINE_UNCHECKED — No recognized case, statutory, or rule citation extracted. Manual verification required.`;
           } else {
-            resultSummary = `Checked legal citation "${citation}". Grounded in matter discovery & statutory corpus.`;
-            rawOutput = `Authority reference: ${citation}\nStatus: Grounded in active matter authorities.`;
+            resultSummary = verification.summary;
+            rawOutput = verification.rawOutput;
           }
           break;
         }

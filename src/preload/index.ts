@@ -75,6 +75,10 @@ export interface LexHarnessBridge {
     extraConfidentialEntities?: MatterConfidentialEntity[];
   }): Promise<AppBootstrapState>;
   scanMatterRoster(payload: { matterId: string }): Promise<AppBootstrapState>;
+  retryMessageReview(payload: {
+    matterId: string;
+    messageId: string;
+  }): Promise<AppBootstrapState>;
   syncMatterFolder(payload: { matterId: string }): Promise<{
     result: FolderSyncResult;
     state: AppBootstrapState;
@@ -279,6 +283,8 @@ const bridge: LexHarnessBridge = {
   prepareTurn: (payload) => ipcRenderer.invoke('legal:prepare-turn', payload),
   runTurn: (payload) => ipcRenderer.invoke('legal:run-turn', payload),
   scanMatterRoster: (payload) => ipcRenderer.invoke('legal:scan-matter-roster', payload),
+  retryMessageReview: (payload) =>
+    ipcRenderer.invoke('legal:retry-message-review', payload),
   syncMatterFolder: (payload) =>
     ipcRenderer.invoke('legal:sync-matter-folder', payload),
   pickMatterFolder: (payload) =>

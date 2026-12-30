@@ -620,6 +620,26 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    'legal:retry-message-review',
+    async (
+      _event,
+      payload: {
+        matterId: string;
+        messageId: string;
+      }
+    ) => {
+      await agentLoop.retryMessageReview({
+        matterId: payload.matterId,
+        messageId: payload.messageId,
+        onProgress: (progressEvent) => {
+          mainWindow?.webContents.send('legal:agent-progress', progressEvent);
+        },
+      });
+      return buildBootstrapState();
+    }
+  );
+
+  ipcMain.handle(
     'legal:scan-matter-roster',
     async (_event, payload: { matterId: string }) => {
       await agentLoop.scanMatterDocumentsForConfidentialRoster(payload.matterId);

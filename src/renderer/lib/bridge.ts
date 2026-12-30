@@ -76,6 +76,10 @@ declare global {
         extraConfidentialEntities?: MatterConfidentialEntity[];
       }): Promise<AppBootstrapState>;
       scanMatterRoster(payload: { matterId: string }): Promise<AppBootstrapState>;
+      retryMessageReview?(payload: {
+        matterId: string;
+        messageId: string;
+      }): Promise<AppBootstrapState>;
       syncMatterFolder(payload: { matterId: string }): Promise<{
         result: FolderSyncResult;
         state: AppBootstrapState;
@@ -389,6 +393,16 @@ export const ipcBridge = {
   async scanMatterRoster(matterId: string): Promise<AppBootstrapState> {
     if (window.lexharness?.scanMatterRoster) {
       return window.lexharness.scanMatterRoster({ matterId });
+    }
+    return this.bootstrap();
+  },
+
+  async retryMessageReview(payload: {
+    matterId: string;
+    messageId: string;
+  }): Promise<AppBootstrapState> {
+    if (window.lexharness?.retryMessageReview) {
+      return window.lexharness.retryMessageReview(payload);
     }
     return this.bootstrap();
   },
