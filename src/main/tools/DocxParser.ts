@@ -4,7 +4,12 @@ import {
   DocxComment,
   DocxTrackedChange,
   ExportDocxPayload,
+  ParsedDocumentPage,
 } from '../../shared/types';
+import {
+  deriveDocumentPagesFromContent,
+  extractFirstBatesLabel,
+} from '../../shared/sourceVerification';
 
 export interface ParsedDocxResult {
   fileName: string;
@@ -12,6 +17,7 @@ export interface ParsedDocxResult {
   content: string;
   pageCount: number;
   summary: string;
+  pages: ParsedDocumentPage[];
   trackedChanges: DocxTrackedChange[];
   comments: DocxComment[];
   stats: {
@@ -809,6 +815,50 @@ export function parseDocxBuffer(
   let firstHeadingText = '';
 
   const blocks: string[] = [];
+  interface DocxPageBucket {
+    pageNumber: number;
+    sectionTitle?: string;
+    paragraphStart: number;
+    blocks: string[];
+  }
+  const explicitPageBuckets: DocxPageBucket[] = [
+    { pageNumber: 1, paragraphStart: 1, blocks: [] },
+  ];
+  let hasExplicitPageBreak = false;
+  let currentSectionTitle: string | undefined;
+  let totalParagraphCounter = 0;
+
+  const pushBlockToCurrentPage = (blockText: string, headingText?: string) => {
+    totalParagraphCounter++;
+    const currentBucket = explicitPageBuckets[explicitPageBuckets.length - 1];
+    if (currentBucket.blocks.length === 0) {
+      currentBucket.paragraphStart = totalParagraphCounter;
+      if (headingText) {
+        currentBucket.sectionTitle = headingText;
+      } else if (currentSectionTitle && !currentBucket.sectionTitle) {
+        currentBucket.sectionTitle = currentSectionTitle;
+      }
+    } else if (headingText && !currentBucket.sectionTitle) {
+      currentBucket.sectionTitle = headingText;
+    }
+    if (headingText) {
+      currentSectionTitle = headingText;
+    }
+    currentBucket.blocks.push(blockText);
+    blocks.push(blockText);
+  };
+
+  const startNewExplicitPage = () => {
+    hasExplicitPageBreak = true;
+    const currentBucket = explicitPageBuckets[explicitPageBuckets.length - 1];
+    if (currentBucket.blocks.length === 0) return;
+    explicitPageBuckets.push({
+      pageNumber: explicitPageBuckets.length + 1,
+      sectionTitle: currentSectionTitle,
+      paragraphStart: totalParagraphCounter + 1,
+      blocks: [],
+    });
+  };
 
   const bodyMatch = /<w:body\b[^>]*>([\s\S]*?)<\/w:body>/.exec(documentXml);
   const bodyXml = bodyMatch ? bodyMatch[1] : documentXml;
@@ -822,12 +872,23 @@ export function parseDocxBuffer(
       const mdTable = formatTableBlock(blockMatch[1], inlineCtx);
       if (mdTable) {
         tableCount++;
-        blocks.push(mdTable);
+        pushBlockToCurrentPage(mdTable);
       }
     } else if (blockMatch[2] !== undefined) {
       const pXml = blockMatch[2];
       const pPrMatch = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(pXml);
       const pPrXml = pPrMatch ? pPrMatch[1] : '';
+
+      const hasPageBreakBefore =
+        /<w:pageBreakBefore\b(?![^>]*w:val="(?:0|false)")/i.test(pPrXml);
+      const hasInlinePageBreak =
+        /<w:br\b[^>]*w:type="page"[^>]*\/?>/i.test(pXml) ||
+        /<w:lastRenderedPageBreak\b[^>]*\/?>/i.test(pXml);
+      const hasSectionBreakAfter = /<w:sectPr\b/.test(pPrXml);
+
+      if (hasPageBreakBefore) {
+        startNewExplicitPage();
+      }
 
       const pStyleMatch = /<w:pStyle\b[^>]*w:val="([^"]+)"/.exec(pPrXml);
       const pStyleId = pStyleMatch ? pStyleMatch[1] : null;
@@ -853,33 +914,62 @@ export function parseDocxBuffer(
         }
       }
 
+      // If an inline page break splits text inside a single paragraph, check whether break is before or after text
+      let breakBeforeText = false;
+      let breakAfterText = false;
+      if (hasInlinePageBreak) {
+        const firstBreakIdx = pXml.search(
+          /<w:br\b[^>]*w:type="page"[^>]*\/?>|<w:lastRenderedPageBreak\b[^>]*\/?>/i
+        );
+        const firstTextIdx = pXml.search(/<w:t(?:\s[^>]*)?>/);
+        if (firstTextIdx === -1 || firstBreakIdx < firstTextIdx) {
+          breakBeforeText = true;
+        } else {
+          breakAfterText = true;
+        }
+      }
+
+      if (breakBeforeText) {
+        startNewExplicitPage();
+      }
+
       const rawText = extractInlineTextFromXml(pXml, inlineCtx).trim();
 
-      if (!rawText) continue;
+      if (!rawText) {
+        if (hasSectionBreakAfter) {
+          startNewExplicitPage();
+        }
+        continue;
+      }
 
       if (headingLevel) {
         headingCount++;
         const hashes = '#'.repeat(Math.min(6, Math.max(1, headingLevel)));
+        const cleanHeading = rawText
+          .replace(/\{\+([\s\S]*?)\+\}/g, '$1')
+          .replace(/\{~[\s\S]*?~\}/g, '')
+          .replace(/\[Comment #\d+\]/g, '')
+          .trim();
         if (numId) {
           numberedParagraphCount++;
           const prefix = nextListMarker(numId, ilvl).trim();
-          blocks.push(`${hashes} ${prefix} ${rawText}`);
+          pushBlockToCurrentPage(`${hashes} ${prefix} ${rawText}`, cleanHeading);
         } else {
-          blocks.push(`${hashes} ${rawText}`);
+          pushBlockToCurrentPage(`${hashes} ${rawText}`, cleanHeading);
         }
         if (!firstHeadingText) {
-          firstHeadingText = rawText
-            .replace(/\{\+([\s\S]*?)\+\}/g, '$1')
-            .replace(/\{~[\s\S]*?~\}/g, '')
-            .replace(/\[Comment #\d+\]/g, '')
-            .trim();
+          firstHeadingText = cleanHeading;
         }
       } else if (numId) {
         numberedParagraphCount++;
         const marker = nextListMarker(numId, ilvl);
-        blocks.push(`${marker}${rawText}`);
+        pushBlockToCurrentPage(`${marker}${rawText}`);
       } else {
-        blocks.push(rawText);
+        pushBlockToCurrentPage(rawText);
+      }
+
+      if (breakAfterText || hasSectionBreakAfter) {
+        startNewExplicitPage();
       }
     }
   }
@@ -905,7 +995,9 @@ export function parseDocxBuffer(
 
   const footnoteCount = footnoteLines.length;
   if (footnoteLines.length > 0) {
-    blocks.push(`### Footnotes\n\n${footnoteLines.join('\n')}`);
+    const fnBlock = `### Footnotes\n\n${footnoteLines.join('\n')}`;
+    blocks.push(fnBlock);
+    explicitPageBuckets[explicitPageBuckets.length - 1].blocks.push(fnBlock);
   }
 
   // Append Tracked Changes Audit section if any exist
@@ -915,7 +1007,9 @@ export function parseDocxBuffer(
       const label = tc.type === 'insertion' ? 'Inserted' : 'Deleted';
       return `- **[${label} by ${tc.author}${dateSuffix}]**: "${tc.text}"`;
     });
-    blocks.push(`### Tracked Changes\n\n${changeLines.join('\n')}`);
+    const tcBlock = `### Tracked Changes\n\n${changeLines.join('\n')}`;
+    blocks.push(tcBlock);
+    explicitPageBuckets[explicitPageBuckets.length - 1].blocks.push(tcBlock);
   }
 
   // Append Comments section if any exist
@@ -925,7 +1019,9 @@ export function parseDocxBuffer(
       const anchorPrefix = c.anchorText ? ` on *"${c.anchorText}"*` : '';
       return `- **[Comment #${c.id} — ${c.author}${dateSuffix}]**${anchorPrefix}: ${c.text}`;
     });
-    blocks.push(`### Margin Comments\n\n${commentLines.join('\n')}`);
+    const cmtBlock = `### Margin Comments\n\n${commentLines.join('\n')}`;
+    blocks.push(cmtBlock);
+    explicitPageBuckets[explicitPageBuckets.length - 1].blocks.push(cmtBlock);
   }
 
   const content = blocks.join('\n\n').trim();
@@ -939,7 +1035,26 @@ export function parseDocxBuffer(
       ? firstHeadingText
       : baseName || 'Imported Word Document';
 
-  const pageCount = Math.max(1, Math.ceil(content.length / 1800));
+  const nonEmptyExplicitBuckets = explicitPageBuckets.filter(
+    (b) => b.blocks.length > 0
+  );
+  const pages: ParsedDocumentPage[] =
+    hasExplicitPageBreak && nonEmptyExplicitBuckets.length > 1
+      ? nonEmptyExplicitBuckets.map((bucket, idx) => {
+          const text = bucket.blocks.join('\n\n').trim();
+          const paraCount = Math.max(1, bucket.blocks.length);
+          return {
+            pageNumber: idx + 1,
+            batesLabel: extractFirstBatesLabel(text),
+            sectionTitle: bucket.sectionTitle,
+            paragraphStart: bucket.paragraphStart,
+            paragraphEnd: bucket.paragraphStart + paraCount - 1,
+            text,
+          };
+        })
+      : deriveDocumentPagesFromContent(content);
+
+  const pageCount = Math.max(1, pages.length);
   const summarySource = blocks
     .find((b) => !b.startsWith('#') && !b.startsWith('|'))
     ?.replace(/\s+/g, ' ')
@@ -967,6 +1082,7 @@ export function parseDocxBuffer(
     content,
     pageCount,
     summary,
+    pages,
     trackedChanges,
     comments,
     stats: {
@@ -1074,12 +1190,14 @@ export function parseCsvBuffer(
     160
   );
 
+  const pages = deriveDocumentPagesFromContent(content);
   return {
     fileName: path.basename(originalFileName),
     suggestedTitle: baseName,
     content,
-    pageCount: Math.max(1, Math.ceil(content.length / 1800)),
+    pageCount: Math.max(1, pages.length),
     summary,
+    pages,
     trackedChanges: [],
     comments: [],
     stats: {
@@ -1337,12 +1455,28 @@ export function parseXlsxBuffer(
     160
   );
 
+  const sheetBlocks = blocks.slice(1);
+  const pages: ParsedDocumentPage[] =
+    sheetBlocks.length > 0
+      ? sheetBlocks.map((sheetBlock, idx) => ({
+          pageNumber: idx + 1,
+          batesLabel: extractFirstBatesLabel(sheetBlock),
+          sectionTitle: sheets[idx]?.name
+            ? `Sheet: ${sheets[idx].name}`
+            : `Sheet ${idx + 1}`,
+          paragraphStart: idx + 1,
+          paragraphEnd: idx + 1,
+          text: sheetBlock,
+        }))
+      : deriveDocumentPagesFromContent(content);
+
   return {
     fileName: path.basename(originalFileName),
     suggestedTitle: baseName,
     content,
-    pageCount: Math.max(1, Math.ceil(content.length / 1800)),
+    pageCount: Math.max(1, pages.length),
     summary,
+    pages,
     trackedChanges: [],
     comments: [],
     stats: {
@@ -1488,7 +1622,9 @@ export function parseRtfBuffer(
         }
 
         if (!current.skip) {
-          if (word === 'par' || word === 'sect' || word === 'line' || word === 'row') {
+          if (word === 'page') {
+            out += '\f';
+          } else if (word === 'par' || word === 'sect' || word === 'line' || word === 'row') {
             out += '\n';
           } else if (word === 'tab' || word === 'cell') {
             out += '\t';
@@ -1520,7 +1656,22 @@ export function parseRtfBuffer(
     i++;
   }
 
+  const rawPagesFromRtf = out.includes('\f')
+    ? out
+        .split('\f')
+        .map((pageRaw) =>
+          pageRaw
+            .split(/\n+/)
+            .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+            .filter(Boolean)
+            .join('\n\n')
+            .trim()
+        )
+        .filter(Boolean)
+    : [];
+
   const paragraphs = out
+    .replace(/\f/g, '\n')
     .split(/\n+/)
     .map((line) => line.replace(/[ \t]+/g, ' ').trim())
     .filter(Boolean);
@@ -1537,13 +1688,18 @@ export function parseRtfBuffer(
     firstLine.length >= 4 && firstLine.length <= 90 ? firstLine : baseName;
 
   const summary = (paragraphs.slice(0, 2).join(' ') || content).slice(0, 160);
+  const pages =
+    rawPagesFromRtf.length > 1
+      ? deriveDocumentPagesFromContent(rawPagesFromRtf.join('\f'))
+      : deriveDocumentPagesFromContent(content);
 
   return {
     fileName: path.basename(originalFileName),
     suggestedTitle,
     content,
-    pageCount: Math.max(1, Math.ceil(content.length / 1800)),
+    pageCount: Math.max(1, pages.length),
     summary,
+    pages,
     trackedChanges: [],
     comments: [],
     stats: {
@@ -1713,6 +1869,182 @@ function extractTextFromPdfContentStream(
   return lines.join('\n');
 }
 
+interface PdfIndirectObject {
+  key: string;
+  body: string;
+  bodyStartOffset: number;
+}
+
+function decodePdfStreamFromBody(
+  buffer: Buffer,
+  rawLatin: string,
+  objBody: string,
+  bodyStartOffset: number
+): string | null {
+  const streamMatch = /<<([\s\S]*?)>>\s*stream\r?\n/.exec(objBody);
+  if (!streamMatch) return null;
+  const dict = streamMatch[1];
+  if (/\/Subtype\s*\/Image\b/.test(dict) || /\/Length1\b/.test(dict)) {
+    return null;
+  }
+
+  const startOffset = bodyStartOffset + streamMatch.index + streamMatch[0].length;
+  const endIdx = rawLatin.indexOf('endstream', startOffset);
+  if (endIdx === -1) return null;
+
+  let streamEnd = endIdx;
+  if (rawLatin[streamEnd - 1] === '\n') streamEnd--;
+  if (rawLatin[streamEnd - 1] === '\r') streamEnd--;
+
+  const slice = buffer.subarray(startOffset, streamEnd);
+  const isFlate = /\/FlateDecode\b/.test(dict);
+
+  if (isFlate) {
+    try {
+      return zlib.inflateSync(slice).toString('latin1');
+    } catch {
+      try {
+        return zlib.inflateRawSync(slice).toString('latin1');
+      } catch {
+        return null;
+      }
+    }
+  }
+  if (!/\/Filter\b/.test(dict)) {
+    return slice.toString('latin1');
+  }
+  return null;
+}
+
+function parsePdfIndirectObjects(rawLatin: string): {
+  objectMap: Map<string, PdfIndirectObject>;
+  orderedObjects: PdfIndirectObject[];
+} {
+  const objectMap = new Map<string, PdfIndirectObject>();
+  const orderedObjects: PdfIndirectObject[] = [];
+  const objHeaderRegex = /(?:^|[\r\n\s])(\d+)\s+(\d+)\s+obj\b/g;
+  let m: RegExpExecArray | null;
+
+  while ((m = objHeaderRegex.exec(rawLatin)) !== null) {
+    const objKey = `${m[1]} ${m[2]}`;
+    const bodyStart = m.index + m[0].length;
+    const endObjIdx = rawLatin.indexOf('endobj', bodyStart);
+    if (endObjIdx === -1) continue;
+
+    // Advance regex cursor past this object's endobj to avoid matching inside binary streams
+    objHeaderRegex.lastIndex = endObjIdx + 6;
+    const obj: PdfIndirectObject = {
+      key: objKey,
+      body: rawLatin.slice(bodyStart, endObjIdx),
+      bodyStartOffset: bodyStart,
+    };
+    objectMap.set(objKey, obj);
+    orderedObjects.push(obj);
+  }
+
+  return { objectMap, orderedObjects };
+}
+
+function extractPdfRefList(fragment: string): string[] {
+  const refs: string[] = [];
+  const refRegex = /(\d+)\s+(\d+)\s+R\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = refRegex.exec(fragment)) !== null) {
+    refs.push(`${m[1]} ${m[2]}`);
+  }
+  return refs;
+}
+
+function collectOrderedPdfPageObjects(
+  objectMap: Map<string, PdfIndirectObject>,
+  orderedObjects: PdfIndirectObject[]
+): PdfIndirectObject[] {
+  const isPageObj = (obj: PdfIndirectObject) =>
+    /\/Type\s*\/Page\b(?!s)/.test(obj.body);
+  const isPagesNode = (obj: PdfIndirectObject) =>
+    /\/Type\s*\/Pages\b/.test(obj.body);
+
+  // Locate root /Pages node via /Catalog -> /Pages, or a /Pages node without /Parent
+  let rootPagesKey: string | null = null;
+  for (const obj of orderedObjects) {
+    if (/\/Type\s*\/Catalog\b/.test(obj.body)) {
+      const pMatch = /\/Pages\s+(\d+)\s+(\d+)\s+R\b/.exec(obj.body);
+      if (pMatch) {
+        rootPagesKey = `${pMatch[1]} ${pMatch[2]}`;
+        break;
+      }
+    }
+  }
+  if (!rootPagesKey) {
+    const rootNode = orderedObjects.find(
+      (obj) => isPagesNode(obj) && !/\/Parent\s+\d+\s+\d+\s+R\b/.test(obj.body)
+    );
+    if (rootNode) rootPagesKey = rootNode.key;
+  }
+
+  const visited = new Set<string>();
+  const collected: PdfIndirectObject[] = [];
+
+  const traverse = (key: string) => {
+    if (visited.has(key)) return;
+    visited.add(key);
+    const obj = objectMap.get(key);
+    if (!obj) return;
+    if (isPageObj(obj)) {
+      collected.push(obj);
+      return;
+    }
+    if (isPagesNode(obj)) {
+      const kidsMatch = /\/Kids\s*\[([\s\S]*?)\]/.exec(obj.body);
+      if (kidsMatch) {
+        for (const kidRef of extractPdfRefList(kidsMatch[1])) {
+          traverse(kidRef);
+        }
+      }
+    }
+  };
+
+  if (rootPagesKey) {
+    traverse(rootPagesKey);
+  }
+
+  // Fallback: collect all /Type /Page objects in file order (e.g. minimal PDFs without a /Pages node)
+  if (collected.length === 0) {
+    for (const obj of orderedObjects) {
+      if (isPageObj(obj)) {
+        collected.push(obj);
+      }
+    }
+  }
+
+  return collected;
+}
+
+function resolvePageContentStreamKeys(
+  pageObj: PdfIndirectObject,
+  objectMap: Map<string, PdfIndirectObject>
+): string[] {
+  // Case 1: /Contents [ 4 0 R 5 0 R ]
+  const arrayMatch = /\/Contents\s*\[([\s\S]*?)\]/.exec(pageObj.body);
+  if (arrayMatch) {
+    return extractPdfRefList(arrayMatch[1]);
+  }
+  // Case 2: /Contents 3 0 R (may point to a stream object OR an indirect array of stream refs)
+  const singleMatch = /\/Contents\s+(\d+)\s+(\d+)\s+R\b/.exec(pageObj.body);
+  if (singleMatch) {
+    const refKey = `${singleMatch[1]} ${singleMatch[2]}`;
+    const target = objectMap.get(refKey);
+    if (target && !target.body.includes('stream')) {
+      const indirectArray = /^\s*\[([\s\S]*?)\]/.exec(target.body);
+      if (indirectArray) {
+        return extractPdfRefList(indirectArray[1]);
+      }
+    }
+    return [refKey];
+  }
+  return [];
+}
+
 export function parsePdfBuffer(
   buffer: Buffer,
   originalFileName = 'Document.pdf'
@@ -1728,42 +2060,56 @@ export function parsePdfBuffer(
   const pageMatches = rawLatin.match(/\/Type\s*\/Page\b(?!s)/g);
   const detectedPageCount = pageMatches ? pageMatches.length : 0;
 
-  // Decompress all PDF streams first so we can extract ToUnicode CMaps and page text
-  const decodedStreams: string[] = [];
-  const streamRegex = /<<([\s\S]*?)>>\s*stream\r?\n/g;
-  let sMatch: RegExpExecArray | null;
+  // Parse PDF indirect objects so we can map streams cleanly to exact /Type /Page objects
+  const { objectMap, orderedObjects } = parsePdfIndirectObjects(rawLatin);
 
-  while ((sMatch = streamRegex.exec(rawLatin)) !== null) {
-    const dict = sMatch[1];
-    // Skip binary images or font binaries
-    if (/\/Subtype\s*\/Image\b/.test(dict) || /\/Length1\b/.test(dict)) {
-      continue;
+  // Decode streams indexed by object key as well as ordered list for CMap + fallback scanning
+  const decodedStreamByObjKey = new Map<string, string>();
+  const allDecodedStreams: string[] = [];
+
+  for (const obj of orderedObjects) {
+    const decoded = decodePdfStreamFromBody(
+      buffer,
+      rawLatin,
+      obj.body,
+      obj.bodyStartOffset
+    );
+    if (decoded !== null) {
+      decodedStreamByObjKey.set(obj.key, decoded);
+      allDecodedStreams.push(decoded);
     }
-    const startOffset = sMatch.index + sMatch[0].length;
-    const endIdx = rawLatin.indexOf('endstream', startOffset);
-    if (endIdx === -1) continue;
+  }
 
-    let streamEnd = endIdx;
-    if (rawLatin[streamEnd - 1] === '\n') streamEnd--;
-    if (rawLatin[streamEnd - 1] === '\r') streamEnd--;
-
-    const slice = buffer.subarray(startOffset, streamEnd);
-    const isFlate = /\/FlateDecode\b/.test(dict);
-
-    if (isFlate) {
-      try {
-        const inflated = zlib.inflateSync(slice);
-        decodedStreams.push(inflated.toString('latin1'));
-      } catch {
-        try {
-          const inflatedRaw = zlib.inflateRawSync(slice);
-          decodedStreams.push(inflatedRaw.toString('latin1'));
-        } catch {
-          // Ignore undecodable binary stream
-        }
+  // Fallback raw stream scan if object parsing missed any streams (e.g. compressed object streams)
+  if (allDecodedStreams.length === 0) {
+    const streamRegex = /<<([\s\S]*?)>>\s*stream\r?\n/g;
+    let sMatch: RegExpExecArray | null;
+    while ((sMatch = streamRegex.exec(rawLatin)) !== null) {
+      const dict = sMatch[1];
+      if (/\/Subtype\s*\/Image\b/.test(dict) || /\/Length1\b/.test(dict)) {
+        continue;
       }
-    } else if (!/\/Filter\b/.test(dict)) {
-      decodedStreams.push(slice.toString('latin1'));
+      const startOffset = sMatch.index + sMatch[0].length;
+      const endIdx = rawLatin.indexOf('endstream', startOffset);
+      if (endIdx === -1) continue;
+      let streamEnd = endIdx;
+      if (rawLatin[streamEnd - 1] === '\n') streamEnd--;
+      if (rawLatin[streamEnd - 1] === '\r') streamEnd--;
+      const slice = buffer.subarray(startOffset, streamEnd);
+      const isFlate = /\/FlateDecode\b/.test(dict);
+      if (isFlate) {
+        try {
+          allDecodedStreams.push(zlib.inflateSync(slice).toString('latin1'));
+        } catch {
+          try {
+            allDecodedStreams.push(zlib.inflateRawSync(slice).toString('latin1'));
+          } catch {
+            // Ignore undecodable binary stream
+          }
+        }
+      } else if (!/\/Filter\b/.test(dict)) {
+        allDecodedStreams.push(slice.toString('latin1'));
+      }
     }
   }
 
@@ -1783,7 +2129,7 @@ export function parsePdfBuffer(
     return res;
   };
 
-  for (const st of decodedStreams) {
+  for (const st of allDecodedStreams) {
     if (!st.includes('beginbfchar') && !st.includes('beginbfrange')) continue;
 
     const bfCharRegex = /beginbfchar([\s\S]*?)endbfchar/g;
@@ -1821,14 +2167,49 @@ export function parsePdfBuffer(
     }
   }
 
-  // Extract text from content streams
-  const extractedChunks: string[] = [];
-  for (const st of decodedStreams) {
-    if (st.includes('beginbfchar') || st.includes('beginbfrange')) continue;
-    const text = extractTextFromPdfContentStream(st, cMap).trim();
-    if (text) {
-      extractedChunks.push(text);
+  // Extract per-page text by mapping /Type /Page objects -> /Contents streams
+  const orderedPageObjects = collectOrderedPdfPageObjects(objectMap, orderedObjects);
+  const perPageExtracted: ParsedDocumentPage[] = [];
+  let runningParagraph = 1;
+  let mappedAnyPageText = false;
+
+  for (let pageIdx = 0; pageIdx < orderedPageObjects.length; pageIdx++) {
+    const pageObj = orderedPageObjects[pageIdx];
+    const contentKeys = resolvePageContentStreamKeys(pageObj, objectMap);
+    const streamTexts: string[] = [];
+
+    for (const cKey of contentKeys) {
+      const st = decodedStreamByObjKey.get(cKey);
+      if (!st) continue;
+      if (st.includes('beginbfchar') || st.includes('beginbfrange')) continue;
+      const text = extractTextFromPdfContentStream(st, cMap).trim();
+      if (text) {
+        streamTexts.push(text);
+      }
     }
+
+    const pageText = streamTexts.join('\n').trim();
+    if (pageText) {
+      mappedAnyPageText = true;
+    }
+    const pageLines = pageText
+      .split(/\n+/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const paraCount = Math.max(1, pageLines.length);
+    const headingLine = pageLines.find(
+      (l) => l === l.toUpperCase() && l.length >= 5 && l.length <= 90 && /[A-Z]{3,}/.test(l)
+    );
+
+    perPageExtracted.push({
+      pageNumber: pageIdx + 1,
+      batesLabel: extractFirstBatesLabel(pageText),
+      sectionTitle: headingLine,
+      paragraphStart: runningParagraph,
+      paragraphEnd: runningParagraph + paraCount - 1,
+      text: pageText,
+    });
+    runningParagraph += paraCount;
   }
 
   const baseName =
@@ -1837,7 +2218,53 @@ export function parsePdfBuffer(
       .replace(/[_-]+/g, ' ')
       .trim() || 'Imported PDF Document';
 
-  const rawBody = extractedChunks.join('\n\n').trim();
+  let pages: ParsedDocumentPage[];
+  let rawBody: string;
+
+  if (mappedAnyPageText && perPageExtracted.length > 0) {
+    pages = perPageExtracted;
+    rawBody = perPageExtracted
+      .map((p) => p.text)
+      .filter(Boolean)
+      .join('\n\n')
+      .trim();
+  } else {
+    // Fallback: extract text sequentially from all non-CMap content streams
+    const extractedChunks: string[] = [];
+    for (const st of allDecodedStreams) {
+      if (st.includes('beginbfchar') || st.includes('beginbfrange')) continue;
+      const text = extractTextFromPdfContentStream(st, cMap).trim();
+      if (text) {
+        extractedChunks.push(text);
+      }
+    }
+    rawBody = extractedChunks.join('\n\n').trim();
+    if (extractedChunks.length > 1) {
+      let fallbackPara = 1;
+      pages = extractedChunks.map((chunk, idx) => {
+        const chunkLines = chunk
+          .split(/\n+/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const count = Math.max(1, chunkLines.length);
+        const page: ParsedDocumentPage = {
+          pageNumber: idx + 1,
+          batesLabel: extractFirstBatesLabel(chunk),
+          paragraphStart: fallbackPara,
+          paragraphEnd: fallbackPara + count - 1,
+          text: chunk,
+        };
+        fallbackPara += count;
+        return page;
+      });
+    } else {
+      pages = deriveDocumentPagesFromContent(
+        rawBody ||
+          `# ${baseName}\n\n[Note: This PDF appears to be a scanned image without an embedded text layer.]`
+      );
+    }
+  }
+
   const content =
     rawBody.length > 0
       ? rawBody
@@ -1852,9 +2279,11 @@ export function parsePdfBuffer(
     firstLine.length >= 4 && firstLine.length <= 90 ? firstLine : baseName;
 
   const pageCount =
-    detectedPageCount > 0
+    mappedAnyPageText && pages.length > 0
+      ? pages.length
+      : detectedPageCount > 0
       ? detectedPageCount
-      : Math.max(1, Math.ceil(content.length / 1800));
+      : Math.max(1, pages.length);
   const summary =
     rawBody.length > 0
       ? rawBody.replace(/\s+/g, ' ').slice(0, 160)
@@ -1866,6 +2295,7 @@ export function parsePdfBuffer(
     content,
     pageCount,
     summary,
+    pages,
     trackedChanges: [],
     comments: [],
     stats: {
@@ -1887,7 +2317,9 @@ export function parseTxtBuffer(
   if (raw.charCodeAt(0) === 0xfeff) {
     raw = raw.slice(1);
   }
-  const content = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  const normalizedRaw = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  const pages = deriveDocumentPagesFromContent(normalizedRaw);
+  const content = normalizedRaw.replace(/\f/g, '\n\n').trim();
   const baseName =
     path
       .basename(originalFileName, path.extname(originalFileName))
@@ -1905,7 +2337,7 @@ export function parseTxtBuffer(
   const suggestedTitle =
     firstHeading && firstHeading.length <= 90 ? firstHeading : baseName;
 
-  const pageCount = Math.max(1, Math.ceil(content.length / 1800));
+  const pageCount = Math.max(1, pages.length);
   const summarySource =
     lines.find((l) => !l.startsWith('#')) || content.replace(/\s+/g, ' ');
   const summary = summarySource.replace(/\s+/g, ' ').slice(0, 160);
@@ -1916,6 +2348,7 @@ export function parseTxtBuffer(
     content,
     pageCount,
     summary,
+    pages,
     trackedChanges: [],
     comments: [],
     stats: {

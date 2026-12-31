@@ -8,11 +8,18 @@ import {
   LLMProviderId,
   Matter,
   MatterConfidentialEntity,
+  MatterDocument,
   PracticeAreaId,
   PreDispatchReviewPayload,
   ProviderConfig,
+  QuoteFidelityResult,
+  SourceVerificationTarget,
   ThreadMessage,
 } from '../shared/types';
+import {
+  evaluateQuoteFidelity,
+  resolveSourcePinpoint,
+} from '../shared/sourceVerification';
 import { ipcBridge } from './lib/bridge';
 import { ConnectAgentsModal } from './components/ConnectAgentsModal';
 import {
@@ -216,14 +223,210 @@ const escapeRegex = (raw: string): string =>
 interface InlineCitationRenderOptions {
   msgId?: string;
   lineKey?: string;
+  lineText?: string;
   citationAudit?: CitationAuditEntry[];
+  documents?: MatterDocument[];
   activePopoverKey?: string | null;
   onTogglePopover?: (key: string | null) => void;
   onOpenExternalUrl?: (url: string) => void;
+  onOpenSourcePinpoint?: (pinpoint: string, surroundingText?: string) => void;
+  onOpenQuoteInSource?: (fidelity: QuoteFidelityResult) => void;
 }
+
+const LINE_HAS_RECORD_PINPOINT_REGEX =
+  /\b(?:DEF|STATE|EX|DOC|WP|AUTH|APEX)-[A-Z0-9-]+|\[[^\]\n]{2,80}\b(?:p\.|pp\.|page|¶|\d{1,2}:\d{2}:\d{2})[^\]\n]*\]/i;
+
+const getQuoteFidelityBadgeStyle = (matchType: QuoteFidelityResult['matchType']) => {
+  switch (matchType) {
+    case 'EXACT':
+      return {
+        label: 'Exact',
+        className:
+          'bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25',
+      };
+    case 'NEAR_EXACT':
+      return {
+        label: 'Near-Exact',
+        className:
+          'bg-sky-500/15 border-sky-500/35 text-sky-300 hover:bg-sky-500/25',
+      };
+    case 'PARAPHRASE':
+      return {
+        label: 'Paraphrase',
+        className:
+          'bg-amber-500/15 border-amber-500/35 text-amber-300 hover:bg-amber-500/25',
+      };
+    default:
+      return {
+        label: 'Not in Exhibit',
+        className:
+          'bg-rose-500/15 border-rose-500/35 text-rose-300 hover:bg-rose-500/25',
+      };
+  }
+};
+
+const renderClickablePinpointGroup = (
+  rawChip: string,
+  key: string,
+  options?: InlineCitationRenderOptions
+): React.ReactNode | null => {
+  if (!options?.documents?.length || !options?.onOpenSourcePinpoint) return null;
+  const trimmed = rawChip.trim();
+  const isBracketed = trimmed.startsWith('[') && trimmed.endsWith(']');
+  const inner = isBracketed ? trimmed.slice(1, -1).trim() : trimmed;
+
+  // Support semicolon-separated multi-pinpoint citations like "[Keller Dep. 18:4–21, DEF-DEP-0018; STATE-BWC-0004]"
+  const segments = inner.includes(';')
+    ? inner
+        .split(';')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [inner];
+
+  const resolvedSegments = segments.map((seg) => ({
+    seg,
+    resolved: resolveSourcePinpoint(seg, options.documents!, options.lineText),
+  }));
+
+  if (!resolvedSegments.some((s) => s.resolved !== null)) {
+    return null;
+  }
+
+  return (
+    <span key={key} className="inline-flex flex-wrap items-center gap-0.5 mx-0.5 align-baseline">
+      {resolvedSegments.map(({ seg, resolved }, sIdx) => {
+        const displayLabel =
+          isBracketed || segments.length > 1 ? `[${seg}]` : seg;
+        if (!resolved) {
+          return (
+            <code
+              key={`${key}-s-${sIdx}`}
+              className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.07] text-sky-300/95 font-mono text-[12px]"
+            >
+              {displayLabel}
+            </code>
+          );
+        }
+        const tooltip = `Jump to ${resolved.documentTitle} (p. ${resolved.pageNumber}${
+          resolved.batesLabel ? ` · ${resolved.batesLabel}` : ''
+        })${
+          resolved.quoteFidelity
+            ? ` • Quote: ${getQuoteFidelityBadgeStyle(resolved.quoteFidelity.matchType).label}`
+            : ''
+        }`;
+        return (
+          <button
+            key={`${key}-s-${sIdx}`}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              options.onOpenSourcePinpoint?.(seg, options.lineText);
+            }}
+            title={tooltip}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 hover:border-amber-400/50 text-amber-200 font-mono text-[12px] cursor-pointer transition"
+          >
+            <FileSearch className="w-3 h-3 text-amber-400/90 shrink-0" />
+            <span>{displayLabel}</span>
+          </button>
+        );
+      })}
+    </span>
+  );
+};
+
+const renderTextWithQuoteBadges = (
+  plainText: string,
+  keyPrefix: string,
+  options?: InlineCitationRenderOptions
+): React.ReactNode => {
+  if (
+    !plainText ||
+    !options?.documents?.length ||
+    !options?.onOpenQuoteInSource
+  ) {
+    return plainText;
+  }
+
+  const quoteRegex = /("[^"\n]{16,400}"|\u201C[^\u201D\n]{16,400}\u201D)/g;
+  if (!quoteRegex.test(plainText)) {
+    return plainText;
+  }
+  quoteRegex.lastIndex = 0;
+
+  const lineHasRecordPinpoint = Boolean(
+    options.lineText && LINE_HAS_RECORD_PINPOINT_REGEX.test(options.lineText)
+  );
+  const parts = plainText.split(quoteRegex);
+
+  return parts.map((segment, idx) => {
+    if (!segment) return null;
+    if (idx % 2 === 1) {
+      const fidelity = evaluateQuoteFidelity(segment, options.documents!);
+      const shouldShowBadge =
+        fidelity.matchType !== 'NOT_FOUND' || lineHasRecordPinpoint;
+
+      if (!shouldShowBadge) {
+        return <React.Fragment key={`${keyPrefix}-q-${idx}`}>{segment}</React.Fragment>;
+      }
+
+      const badge = getQuoteFidelityBadgeStyle(fidelity.matchType);
+      const canJump = Boolean(fidelity.documentId);
+      const pageSuffix = fidelity.pageNumber ? ` · p. ${fidelity.pageNumber}` : '';
+      const pctSuffix =
+        fidelity.matchType === 'PARAPHRASE' || fidelity.matchType === 'NEAR_EXACT'
+          ? ` (${Math.round(fidelity.similarityScore * 100)}%)`
+          : '';
+
+      return (
+        <span
+          key={`${keyPrefix}-q-${idx}`}
+          className="inline items-baseline"
+          title={fidelity.detail}
+        >
+          <span
+            onClick={(e) => {
+              if (!canJump) return;
+              e.stopPropagation();
+              options.onOpenQuoteInSource?.(fidelity);
+            }}
+            className={
+              canJump
+                ? 'underline decoration-dotted decoration-amber-400/50 underline-offset-2 hover:bg-amber-500/10 rounded px-0.5 cursor-pointer transition'
+                : undefined
+            }
+          >
+            {segment}
+          </span>
+          <button
+            type="button"
+            disabled={!canJump}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (canJump) {
+                options.onOpenQuoteInSource?.(fidelity);
+              }
+            }}
+            title={fidelity.detail}
+            className={`inline-flex items-center gap-0.5 ml-1 px-1.5 py-0.2 rounded border text-[10px] font-mono not-italic font-normal align-middle transition ${
+              canJump ? 'cursor-pointer' : 'cursor-help opacity-85'
+            } ${badge.className}`}
+          >
+            <span>
+              {badge.label}
+              {pctSuffix}
+              {pageSuffix}
+            </span>
+          </button>
+        </span>
+      );
+    }
+    return <React.Fragment key={`${keyPrefix}-qt-${idx}`}>{segment}</React.Fragment>;
+  });
+};
 
 /**
  * Highlights inline legal citations, statutes, and Bates ranges as subtle T3-style monospace pills
+ * (making exhibit/Bates/page pinpoints clickable to jump straight to the source page in the Right Pane)
  * and formats inline Markdown (**bold**, *italic*, `code`) without showing raw asterisks.
  */
 const highlightCitationsOnly = (
@@ -250,12 +453,16 @@ const highlightCitationsOnly = (
     .sort((a, b) => b.length - a.length)
     .map(escapeRegex);
 
+  const bracketedPinpointPattern =
+    '\\[(?:[^\\]\\n]{0,60}\\b(?:DEF|STATE|EX|DOC|WP|AUTH|APEX)-[A-Z0-9-]+[^\\]\\n]{0,80})\\]';
+  const bareBatesWithPinpoint =
+    '(?:DEF|STATE|EX|DOC|WP|AUTH|APEX)-[A-Z0-9-]+(?:–[A-Z0-9-]+)?(?:,\\s*(?:pp?\\.?\\s*\\d+(?:[–-]\\d+)?|¶¶?\\s*\\d+(?:[–-]\\d+)?|\\d{1,2}:\\d{2}:\\d{2}))?';
   const staticCore =
-    '(?:DEF|STATE|EX|DOC|WP|AUTH|APEX)-[A-Z0-9-]+(?:–[A-Z0-9-]+)?|\\d{4}\\s+VT\\s+\\d+|\\d+\\s+V\\.S\\.A\\.\\s+§\\s*\\d+[a-z0-9()]*|T\\.C\\.A\\.\\s+§\\s*[\\d-]+|Tenn\\.\\s+Code\\s+Ann\\.\\s+§\\s*[\\d-a-z()]+|V\\.R\\.Cr\\.P\\.\\s+\\d+[a-z0-9()]*|V\\.R\\.E\\.\\s+\\d+[a-z0-9()]*|Article\\s+11';
+    `${bareBatesWithPinpoint}|\\d{4}\\s+VT\\s+\\d+|\\d+\\s+V\\.S\\.A\\.\\s+§\\s*\\d+[a-z0-9()]*|T\\.C\\.A\\.\\s+§\\s*[\\d-]+|Tenn\\.\\s+Code\\s+Ann\\.\\s+§\\s*[\\d-a-z()]+|V\\.R\\.Cr\\.P\\.\\s+\\d+[a-z0-9()]*|V\\.R\\.E\\.\\s+\\d+[a-z0-9()]*|Article\\s+11`;
   const combinedSource =
     extraParts.length > 0
-      ? `(${extraParts.join('|')}|\\b(?:${staticCore})\\b)`
-      : `(\\b(?:${staticCore})\\b)`;
+      ? `(${bracketedPinpointPattern}|${extraParts.join('|')}|\\b(?:${staticCore})\\b)`
+      : `(${bracketedPinpointPattern}|\\b(?:${staticCore})\\b)`;
   const citationRegex = new RegExp(combinedSource, 'g');
   const parts = text.split(citationRegex);
   return parts.map((part, i) => {
@@ -332,18 +539,36 @@ const highlightCitationsOnly = (
                   <div className="text-zinc-400 leading-relaxed">
                     {audited.existenceDetail}
                   </div>
-                  {audited.courtListenerUrl && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        options.onOpenExternalUrl?.(audited.courtListenerUrl!)
-                      }
-                      className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200 underline cursor-pointer"
-                    >
-                      <span>Open CourtListener opinion</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-3">
+                    {audited.courtListenerUrl && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          options.onOpenExternalUrl?.(audited.courtListenerUrl!)
+                        }
+                        className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200 underline cursor-pointer"
+                      >
+                        <span>Open CourtListener opinion</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </button>
+                    )}
+                    {audited.localSourceBates && options.onOpenSourcePinpoint && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          options.onOpenSourcePinpoint?.(
+                            audited.localSourceBates!,
+                            audited.supportingExcerpt || audited.draftProposition
+                          );
+                          options.onTogglePopover?.(null);
+                        }}
+                        className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                      >
+                        <FileSearch className="w-3 h-3" />
+                        <span>Inspect {audited.localSourceBates}</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="space-y-1.5 pt-1.5 border-t border-white/[0.06]">
@@ -378,6 +603,16 @@ const highlightCitationsOnly = (
           </span>
         );
       }
+
+      const clickablePinpoint = renderClickablePinpointGroup(
+        part,
+        `${keyPrefix}-${i}`,
+        options
+      );
+      if (clickablePinpoint) {
+        return clickablePinpoint;
+      }
+
       return (
         <code
           key={`${keyPrefix}-${i}`}
@@ -387,7 +622,11 @@ const highlightCitationsOnly = (
         </code>
       );
     }
-    return <React.Fragment key={`${keyPrefix}-${i}`}>{part}</React.Fragment>;
+    return (
+      <React.Fragment key={`${keyPrefix}-${i}`}>
+        {renderTextWithQuoteBadges(part, `${keyPrefix}-p-${i}`, options)}
+      </React.Fragment>
+    );
   });
 };
 
@@ -396,6 +635,9 @@ const highlightInlineCitations = (
   options?: InlineCitationRenderOptions
 ): React.ReactNode[] => {
   if (!text) return [];
+  const effectiveOptions = options
+    ? { ...options, lineText: options.lineText ?? text }
+    : undefined;
   const inlineMarkdownRegex =
     /(\*\*\*[\s\S]+?\*\*\*|\*\*[\s\S]+?\*\*|__[\s\S]+?__|\*[^\s*](?:[\s\S]*?[^\s*])?\*|`[^`]+`)/g;
   const tokens = text.split(inlineMarkdownRegex);
@@ -404,7 +646,7 @@ const highlightInlineCitations = (
     if (tok.startsWith('***') && tok.endsWith('***') && tok.length > 6) {
       return (
         <strong key={idx} className="font-semibold italic text-zinc-100">
-          {highlightCitationsOnly(tok.slice(3, -3), `bi-${idx}`, options)}
+          {highlightCitationsOnly(tok.slice(3, -3), `bi-${idx}`, effectiveOptions)}
         </strong>
       );
     }
@@ -415,30 +657,39 @@ const highlightInlineCitations = (
     ) {
       return (
         <strong key={idx} className="font-semibold text-zinc-100">
-          {highlightCitationsOnly(tok.slice(2, -2), `b-${idx}`, options)}
+          {highlightCitationsOnly(tok.slice(2, -2), `b-${idx}`, effectiveOptions)}
         </strong>
       );
     }
     if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
       return (
         <em key={idx} className="italic text-zinc-300">
-          {highlightCitationsOnly(tok.slice(1, -1), `i-${idx}`, options)}
+          {highlightCitationsOnly(tok.slice(1, -1), `i-${idx}`, effectiveOptions)}
         </em>
       );
     }
     if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
+      const codeInner = tok.slice(1, -1);
+      const clickablePinpoint = renderClickablePinpointGroup(
+        codeInner,
+        `code-${idx}`,
+        effectiveOptions
+      );
+      if (clickablePinpoint) {
+        return clickablePinpoint;
+      }
       return (
         <code
           key={idx}
           className="px-1.5 py-0.5 mx-0.5 rounded bg-white/[0.06] border border-white/[0.07] text-sky-300/95 font-mono text-[12px]"
         >
-          {tok.slice(1, -1)}
+          {codeInner}
         </code>
       );
     }
     return (
       <React.Fragment key={idx}>
-        {highlightCitationsOnly(tok.replace(/\*\*/g, ''), `p-${idx}`, options)}
+        {highlightCitationsOnly(tok.replace(/\*\*/g, ''), `p-${idx}`, effectiveOptions)}
       </React.Fragment>
     );
   });
@@ -707,6 +958,52 @@ export const App: React.FC = () => {
   const [studioInitialTab, setStudioInitialTab] =
     useState<StudioTab>('layer1_core');
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
+  const [activeSourceTarget, setActiveSourceTarget] =
+    useState<SourceVerificationTarget | null>(null);
+
+  useEffect(() => {
+    setActiveSourceTarget(null);
+  }, [state?.activeMatterId]);
+
+  const handleOpenSourcePinpoint = (pinpoint: string, surroundingText?: string) => {
+    if (!state?.documents?.length) return;
+    const resolved = resolveSourcePinpoint(pinpoint, state.documents, surroundingText);
+    if (!resolved) return;
+    setIsRightPaneVisible(true);
+    setRightPaneTab('corpus');
+    setSelectedDocId(resolved.documentId);
+    setActiveSourceTarget({
+      documentId: resolved.documentId,
+      documentTitle: resolved.documentTitle,
+      pageNumber: resolved.pageNumber,
+      batesLabel: resolved.batesLabel,
+      paragraphNumber: resolved.paragraphNumber,
+      timestamp: resolved.timestamp,
+      highlightText: resolved.highlightText,
+      quoteFidelity: resolved.quoteFidelity,
+      rawPinpoint: resolved.rawPinpoint,
+      nonce: Date.now(),
+    });
+  };
+
+  const handleOpenQuoteInSource = (fidelity: QuoteFidelityResult) => {
+    if (!fidelity.documentId) return;
+    setIsRightPaneVisible(true);
+    setRightPaneTab('corpus');
+    setSelectedDocId(fidelity.documentId);
+    setActiveSourceTarget({
+      documentId: fidelity.documentId,
+      documentTitle: fidelity.documentTitle,
+      pageNumber: fidelity.pageNumber ?? 1,
+      batesLabel: fidelity.batesLabel,
+      highlightText: fidelity.matchedExcerpt || fidelity.quote,
+      quoteFidelity: fidelity,
+      rawPinpoint: fidelity.batesLabel
+        ? `[${fidelity.batesLabel}, p. ${fidelity.pageNumber ?? 1}]`
+        : `p. ${fidelity.pageNumber ?? 1}`,
+      nonce: Date.now(),
+    });
+  };
 
   // Tucked-away trace & peer review drawers — each section expands independently
   const [expandedReviewMsgIds, setExpandedReviewMsgIds] = useState<
@@ -3204,18 +3501,24 @@ export const App: React.FC = () => {
                           {renderCalmLegalContent(msg.initialDraftBeforeReview, {
                             msgId: `${msg.id}-init`,
                             citationAudit,
+                            documents: state.documents,
                             activePopoverKey: activeCitationPopoverKey,
                             onTogglePopover: setActiveCitationPopoverKey,
                             onOpenExternalUrl: (url) => ipcBridge.openExternalUrl(url),
+                            onOpenSourcePinpoint: handleOpenSourcePinpoint,
+                            onOpenQuoteInSource: handleOpenQuoteInSource,
                           })}
                         </div>
                       ) : (
                         renderCalmLegalContent(effectiveMsgContent, {
                           msgId: msg.id,
                           citationAudit,
+                          documents: state.documents,
                           activePopoverKey: activeCitationPopoverKey,
                           onTogglePopover: setActiveCitationPopoverKey,
                           onOpenExternalUrl: (url) => ipcBridge.openExternalUrl(url),
+                          onOpenSourcePinpoint: handleOpenSourcePinpoint,
+                          onOpenQuoteInSource: handleOpenQuoteInSource,
                         })
                       )}
                     </div>
@@ -3332,6 +3635,8 @@ export const App: React.FC = () => {
                             batesRange: bates,
                             summary: parsed.summary,
                             content: parsed.content,
+                            pageCount: parsed.pageCount,
+                            pages: parsed.pages,
                           });
                           setState(updated);
                           setIsRightPaneVisible(true);
@@ -3501,7 +3806,15 @@ export const App: React.FC = () => {
             documentVersions={state.documentVersions}
             chronologyFacts={state.chronologyFacts}
             selectedDocId={selectedDocId}
-            onSelectDoc={setSelectedDocId}
+            onSelectDoc={(docId) => {
+              setSelectedDocId(docId);
+              if (activeSourceTarget && activeSourceTarget.documentId !== docId) {
+                setActiveSourceTarget(null);
+              }
+            }}
+            sourceTarget={activeSourceTarget}
+            onClearSourceTarget={() => setActiveSourceTarget(null)}
+            onOpenSourcePinpoint={handleOpenSourcePinpoint}
             currentTab={rightPaneTab}
             onTabChange={setRightPaneTab}
             onEditMatter={openEditMatterDialog}

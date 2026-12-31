@@ -37,6 +37,7 @@ export class PromptAssembler {
       `- **Governing Jurisdiction & Forum**: ${matter.jurisdiction}`,
       `- **Mandatory Citation Manual**: ${matter.citationStyle}`,
       `- **Local Matter Corpus Scope**: All factual claims, record pinpoints, and citations must be grounded in the discovery/matter files indexed in \`${matter.folderPath}\` or verified through legal authority lookup.`,
+      `- **Standardized Clickable Record Pinpoints**: Cite every exhibit, deposition, transcript, or record fact with standardized pinpoint chips pairing the Bates/Exhibit ID and exact page, paragraph, or timestamp — e.g., \`[EX-0003, p. 14]\`, \`[STATE-BWC-0009, 23:21:10]\`, \`[DEF-DEP-0018, p. 18]\`, or \`[STATE-0003, ¶ 5]\`. Place verbatim record quotes in quotation marks immediately before the pinpoint chip so counsel can verify quote-to-source fidelity in one click.`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -49,6 +50,7 @@ export class PromptAssembler {
       `- Matter / Docket: ${matter.name} (${matter.matterNumber})`,
       `- Governing Jurisdiction: ${matter.jurisdiction}`,
       `- Required Citation Format: ${matter.citationStyle}`,
+      `- Record Pinpoint Verification: Verify that every factual pinpoint chip (e.g., \`[EX-0003, p. 14]\`, \`[STATE-BWC-0009, 23:21:10]\`) matches the exact page, Bates anchor, timestamp, and verbatim quotation in the indexed exhibit pages.`,
     ].join('\n');
 
     const opposingCounselSystemPrompt = [

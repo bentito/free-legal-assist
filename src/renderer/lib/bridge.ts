@@ -16,6 +16,7 @@ import {
   FolderSyncResult,
   LLMProviderId,
   MatterConfidentialEntity,
+  ParsedDocumentPage,
   ParsedDocxPreview,
   PracticeAreaId,
   PractitionerProfileId,
@@ -209,6 +210,8 @@ declare global {
         batesRange: string;
         summary: string;
         content: string;
+        pageCount?: number;
+        pages?: ParsedDocumentPage[];
       }): Promise<AppBootstrapState>;
       parseDocxBuffer(payload: {
         fileName: string;
@@ -625,6 +628,8 @@ export const ipcBridge = {
     batesRange: string;
     summary: string;
     content: string;
+    pageCount?: number;
+    pages?: ParsedDocumentPage[];
   }): Promise<AppBootstrapState> {
     return window.lexharness!.createDocument(payload);
   },

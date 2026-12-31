@@ -177,8 +177,9 @@ export class MatterFolderWatcher {
         const batesRange = `EX-${String(nextBatesIndex).padStart(4, '0')}`;
         nextBatesIndex++;
 
+        const docId = `doc-sync-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const newDoc: MatterDocument = {
-          id: `doc-sync-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          id: docId,
           matterId,
           title: parsed.suggestedTitle || entry.name,
           fileName: entry.name,
@@ -193,6 +194,16 @@ export class MatterFolderWatcher {
             parsed.content.replace(/\s+/g, ' ').trim().slice(0, 140) ||
             `Auto-synced from matter folder (${entry.name})`,
           content: parsed.content,
+          pages: parsed.pages?.map((p) => ({
+            id: `${docId}-p${p.pageNumber}`,
+            documentId: docId,
+            pageNumber: p.pageNumber,
+            batesLabel: p.batesLabel,
+            sectionTitle: p.sectionTitle,
+            paragraphStart: p.paragraphStart,
+            paragraphEnd: p.paragraphEnd,
+            text: p.text,
+          })),
           createdAt: now,
           updatedAt: now,
         };
