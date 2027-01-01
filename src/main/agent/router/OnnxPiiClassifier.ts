@@ -680,7 +680,11 @@ export class OnnxPiiClassifier {
     const discovered: MatterConfidentialEntity[] = [];
     const seen = new Set<string>();
 
-    const relevantDocs = docs.filter((d) => d.category !== 'STATUTE_AUTHORITY');
+    const relevantDocs = docs.filter(
+      (d) =>
+        d.category !== 'STATUTE_AUTHORITY' &&
+        d.extractionStatus !== 'scanned_no_text'
+    );
     for (const doc of relevantDocs) {
       const sampleText = `${doc.title}\n${doc.summary}\n${doc.content}`.slice(0, 120000);
       if (!sampleText.trim()) continue;

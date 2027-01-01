@@ -12,6 +12,7 @@ import {
   DesktopUpdateCheckResult,
   DesktopUpdateState,
   DocumentCategory,
+  DocumentExtractionStatus,
   ExportDocxPayload,
   FolderSyncResult,
   LLMProviderId,
@@ -23,6 +24,7 @@ import {
   PreDispatchReviewPayload,
   PrivacyRoutingSettings,
   RoutingDecisionLog,
+  ScannedPdfExtractionResult,
   SystemPromptSettings,
   UpdateMatterPayload,
 } from '../../shared/types';
@@ -60,6 +62,7 @@ declare global {
         matterId: string;
         issueId?: string;
         userPrompt: string;
+        searchMatterRecord?: boolean;
         overrideReviewMode?: AdversarialReviewMode;
         overridePracticeAreaId?: PracticeAreaId;
         overridePrimaryProvider?: LLMProviderId;
@@ -70,6 +73,7 @@ declare global {
         matterId: string;
         issueId?: string;
         userPrompt: string;
+        searchMatterRecord?: boolean;
         overrideReviewMode?: AdversarialReviewMode;
         overridePracticeAreaId?: PracticeAreaId;
         overridePrimaryProvider?: LLMProviderId;
@@ -212,12 +216,21 @@ declare global {
         content: string;
         pageCount?: number;
         pages?: ParsedDocumentPage[];
+        extractionStatus?: DocumentExtractionStatus;
+        sourceFilePath?: string;
+        rawPdfBase64?: string;
+        relativePath?: string;
+        exhibitGroup?: string;
       }): Promise<AppBootstrapState>;
       parseDocxBuffer(payload: {
         fileName: string;
         base64Data: string;
       }): Promise<ParsedDocxPreview>;
       pickDocxFile(): Promise<ParsedDocxPreview | null>;
+      extractScannedPdf?(payload: { docId: string }): Promise<{
+        extraction: ScannedPdfExtractionResult;
+        state: AppBootstrapState;
+      }>;
       exportDocx(payload: ExportDocxPayload): Promise<{
         saved: boolean;
         filePath?: string;
@@ -349,6 +362,7 @@ export const ipcBridge = {
     matterId: string;
     issueId?: string;
     userPrompt: string;
+    searchMatterRecord?: boolean;
     overrideReviewMode?: AdversarialReviewMode;
     overridePracticeAreaId?: PracticeAreaId;
     overridePrimaryProvider?: LLMProviderId;
@@ -384,6 +398,7 @@ export const ipcBridge = {
     matterId: string;
     issueId?: string;
     userPrompt: string;
+    searchMatterRecord?: boolean;
     overrideReviewMode?: AdversarialReviewMode;
     overridePracticeAreaId?: PracticeAreaId;
     overridePrimaryProvider?: LLMProviderId;
@@ -630,6 +645,11 @@ export const ipcBridge = {
     content: string;
     pageCount?: number;
     pages?: ParsedDocumentPage[];
+    extractionStatus?: DocumentExtractionStatus;
+    sourceFilePath?: string;
+    rawPdfBase64?: string;
+    relativePath?: string;
+    exhibitGroup?: string;
   }): Promise<AppBootstrapState> {
     return window.lexharness!.createDocument(payload);
   },
@@ -643,6 +663,16 @@ export const ipcBridge = {
 
   async pickDocxFile(): Promise<ParsedDocxPreview | null> {
     return window.lexharness!.pickDocxFile();
+  },
+
+  async extractScannedPdf(docId: string): Promise<{
+    extraction: ScannedPdfExtractionResult;
+    state: AppBootstrapState;
+  }> {
+    if (window.lexharness?.extractScannedPdf) {
+      return window.lexharness.extractScannedPdf({ docId });
+    }
+    throw new Error('Local scanned-PDF text extraction requires the desktop app.');
   },
 
   async exportDocx(payload: ExportDocxPayload): Promise<{

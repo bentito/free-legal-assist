@@ -1,6 +1,7 @@
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
+  DocumentExtractionStatus,
   DocxComment,
   DocxTrackedChange,
   ExportDocxPayload,
@@ -20,6 +21,8 @@ export interface ParsedDocxResult {
   pages: ParsedDocumentPage[];
   trackedChanges: DocxTrackedChange[];
   comments: DocxComment[];
+  extractionStatus?: DocumentExtractionStatus;
+  needsTextExtraction?: boolean;
   stats: {
     headingCount: number;
     numberedParagraphCount: number;
@@ -2608,8 +2611,43 @@ export function parsePdfBuffer(
     }
   }
 
+  const hasImageObjects = /\/Subtype\s*\/Image\b/.test(rawLatin);
+  const stripBoilerplateForScanCheck = (text: string): string =>
+    text
+      .replace(/\b[A-Z]{2,12}(?:-[A-Z0-9]{1,8}){0,3}-\d{2,7}\b/g, ' ')
+      .replace(/\bPage\s+\d+(?:\s+of\s+\d+)?\b/gi, ' ')
+      .replace(/[^a-zA-Z0-9]/g, '');
+
+  const substantiveAlnumCount = stripBoilerplateForScanCheck(rawBody).length;
+  const effectiveDetectedPages = Math.max(
+    1,
+    mappedAnyPageText && pages.length > 0
+      ? pages.length
+      : detectedPageCount > 0
+      ? detectedPageCount
+      : pages.length
+  );
+  const sparsePagesCount =
+    mappedAnyPageText && pages.length >= 2
+      ? pages.filter((p) => stripBoilerplateForScanCheck(p.text).length < 20).length
+      : 0;
+  const predominantlyScannedPages =
+    mappedAnyPageText &&
+    pages.length >= 2 &&
+    sparsePagesCount / pages.length >= 0.6;
+  const lowAvgCharsPerPage =
+    effectiveDetectedPages >= 2 &&
+    substantiveAlnumCount / effectiveDetectedPages < 25;
+
+  const isScannedNoText =
+    rawBody.trim().length === 0 ||
+    (hasImageObjects &&
+      (substantiveAlnumCount < 20 ||
+        predominantlyScannedPages ||
+        lowAvgCharsPerPage));
+
   const content =
-    rawBody.length > 0
+    !isScannedNoText && rawBody.length > 0
       ? rawBody
       : `# ${baseName}\n\n[Note: This PDF appears to be a scanned image without an embedded text layer.]`;
 
@@ -2619,7 +2657,9 @@ export function parsePdfBuffer(
     .filter(Boolean);
   const firstLine = lines[0] || '';
   const suggestedTitle =
-    firstLine.length >= 4 && firstLine.length <= 90 ? firstLine : baseName;
+    !isScannedNoText && firstLine.length >= 4 && firstLine.length <= 90
+      ? firstLine
+      : baseName;
 
   const pageCount =
     mappedAnyPageText && pages.length > 0
@@ -2628,9 +2668,9 @@ export function parsePdfBuffer(
       ? detectedPageCount
       : Math.max(1, pages.length);
   const summary =
-    rawBody.length > 0
+    !isScannedNoText && rawBody.length > 0
       ? rawBody.replace(/\s+/g, ' ').slice(0, 160)
-      : `Scanned PDF document (${pageCount} page${pageCount === 1 ? '' : 's'}).`;
+      : `Scanned PDF without an embedded text layer (${pageCount} page${pageCount === 1 ? '' : 's'}) — run Extract Text to index.`;
 
   return {
     fileName: path.basename(originalFileName),
@@ -2641,6 +2681,8 @@ export function parsePdfBuffer(
     pages,
     trackedChanges: [],
     comments: [],
+    extractionStatus: isScannedNoText ? 'scanned_no_text' : 'indexed',
+    needsTextExtraction: isScannedNoText,
     stats: {
       headingCount: lines.filter((l) => l === l.toUpperCase() && l.length > 4 && l.length < 80).length,
       numberedParagraphCount: lines.filter((l) => /^\d+\./.test(l)).length,

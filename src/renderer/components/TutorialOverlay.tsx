@@ -173,14 +173,14 @@ export const TOUR_STEPS: TourStep[] = [
         cardPlacement: 'bottom-left',
       },
       {
-        text: 'Multi-Format Import: Ingest .docx (preserving legal numbering, tables, footnotes, Word Tracked Changes, and comments), .pdf, .xlsx, .csv, .rtf, .txt, and .md files via file picker or drag-and-drop.',
+        text: 'Multi-Format Import & Scanned PDFs: Ingest .docx (preserving legal numbering, tables, footnotes, Word Tracked Changes, and comments), .pdf, .xlsx, .csv, .rtf, .txt, and .md files via file picker or drag-and-drop. Scanned image-only PDFs display a Scanned / No Text Layer badge with one-click local text extraction.',
         targetSelector: '#tour-import-file-btn',
         openDialog: 'none',
         preferredTab: 'corpus',
         cardPlacement: 'bottom-left',
       },
       {
-        text: 'Sync Folder: Link a local matter folder on disk so new supplemental disclosures are automatically indexed as soon as they are saved.',
+        text: 'Sync Folder: Link a local matter folder on disk to recursively index nested subfolders and automatically re-index modified supplemental disclosures without creating duplicates.',
         targetSelector: '#tour-sync-folder-btn',
         openDialog: 'none',
         preferredTab: 'corpus',
@@ -215,6 +215,12 @@ export const TOUR_STEPS: TourStep[] = [
       {
         text: 'Practice Task Focus: Select the active legal task (e.g., Suppression & Art. 11, Discovery & Impeachment, Bail, or Civil Litigation) to apply task-specific legal standards.',
         targetSelector: '#tour-task-selector',
+        openDialog: 'none',
+        cardPlacement: 'top-left',
+      },
+      {
+        text: 'Search Matter Record: Toggle exhaustive record search to scan every indexed page across 1,000+ page productions with zero missed hits, while normal turns stay fast within your configured token budget.',
+        targetSelector: '#tour-search-record-btn',
         openDialog: 'none',
         cardPlacement: 'top-left',
       },

@@ -4228,6 +4228,34 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                         </div>
                       </div>
                     </label>
+
+                    <div className="pt-3 border-t border-slate-800 flex items-center justify-between gap-4">
+                      <div>
+                        <div className="text-xs font-semibold text-slate-200">
+                          Matter Record Retrieval Budget
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          Caps the volume of ranked exhibit excerpts sent per turn so 1,000-page productions stay fast and within model context limits.
+                        </div>
+                      </div>
+                      <select
+                        value={privacyRoutingSettings?.corpusTokenBudget ?? 24000}
+                        onChange={(e) =>
+                          onSavePrivacyRoutingSettings?.({
+                            corpusTokenBudget: Number(e.target.value),
+                          })
+                        }
+                        aria-label="Matter Record Retrieval Budget"
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-200 focus:outline-none shrink-0"
+                      >
+                        <option value={8000}>8,000 tokens (Compact)</option>
+                        <option value={16000}>16,000 tokens (Balanced)</option>
+                        <option value={24000}>24,000 tokens (Recommended)</option>
+                        <option value={32000}>32,000 tokens (Deep Review)</option>
+                        <option value={48000}>48,000 tokens (Extended)</option>
+                        <option value={64000}>64,000 tokens (Maximum)</option>
+                      </select>
+                    </div>
                   </div>
                 </div>
 

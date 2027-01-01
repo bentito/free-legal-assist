@@ -5,6 +5,13 @@ import {
   ToolCallRecord,
 } from '../../shared/types';
 import { CitationVerifier } from './CitationVerifier';
+import {
+  chunkDocumentPages,
+  clampToolTokenBudget,
+  estimateTokens,
+  rankCorpusChunks,
+  searchMatterRecordExhaustive,
+} from './CorpusSearchIndex';
 
 export class LegalToolExecutor {
   private citationVerifier: CitationVerifier;
@@ -29,71 +36,86 @@ export class LegalToolExecutor {
       switch (toolName) {
         case 'list_matter_documents': {
           const docs = this.db.listDocuments(matterId);
-          resultSummary = `Indexed ${docs.length} matter documents (${docs.reduce((acc, d) => acc + d.pageCount, 0)} total pages).`;
+          const totalPages = docs.reduce((acc, d) => acc + d.pageCount, 0);
+          const scannedCount = docs.filter(
+            (d) => d.extractionStatus === 'scanned_no_text'
+          ).length;
+          resultSummary = `Indexed ${docs.length} matter document(s) (${totalPages} total pages${
+            scannedCount > 0 ? `, ${scannedCount} scanned PDF(s) needing text extraction` : ''
+          }).`;
+          const maxSummaryChars = docs.length > 40 ? 80 : 160;
           rawOutput = docs
-            .map(
-              (d) =>
-                `- [${d.id}] ${d.title} (${d.fileName}) | Category: ${d.category} | Bates: ${d.batesRange} | Pages: ${d.pageCount}\n  Summary: ${d.summary}`
-            )
-            .join('\n\n');
+            .map((d) => {
+              const displayPath = d.relativePath || d.fileName;
+              const groupBit = d.exhibitGroup ? ` | Folder: ${d.exhibitGroup}` : '';
+              const statusBit =
+                d.extractionStatus === 'scanned_no_text'
+                  ? ' | [SCANNED / NO TEXT LAYER]'
+                  : d.extractionStatus === 'extracted'
+                  ? ' | [Text Extracted]'
+                  : '';
+              const compactSummary = (d.summary || '')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, maxSummaryChars);
+              return `- [${d.id}] ${d.title} (${displayPath})${groupBit} | Category: ${d.category} | Bates: ${d.batesRange} | Pages: ${d.pageCount}${statusBit}\n  Summary: ${compactSummary}`;
+            })
+            .join('\n');
           break;
         }
 
         case 'search_matter_corpus': {
           const query = String(args.query || '').trim();
+          const exhaustive = Boolean(args.exhaustive);
+          const configuredBudget = this.db.getPrivacyRoutingSettings().corpusTokenBudget;
+          const tokenBudget = clampToolTokenBudget(
+            typeof args.tokenBudget === 'number' ? args.tokenBudget : undefined,
+            configuredBudget
+          );
           const docs = this.db.listDocuments(matterId);
-          const terms = query
-            .toLowerCase()
-            .split(/\s+/)
-            .filter((t) => t.length > 2);
+          let chunks = this.db.listDocumentChunksForMatter(matterId);
+          if (chunks.length === 0 && docs.length > 0) {
+            chunks = docs.flatMap((d) =>
+              d.extractionStatus === 'scanned_no_text'
+                ? []
+                : chunkDocumentPages({
+                    documentId: d.id,
+                    matterId,
+                    pages:
+                      d.pages && d.pages.length > 0
+                        ? d.pages
+                        : [
+                            {
+                              pageNumber: 1,
+                              batesLabel: d.batesRange,
+                              paragraphStart: 1,
+                              paragraphEnd: 1,
+                              text: d.content,
+                            },
+                          ],
+                  })
+            );
+          }
 
-          const scored = docs
-            .map((doc) => {
-              const haystack = `${doc.title} ${doc.summary} ${doc.content}`.toLowerCase();
-              let score = 0;
-              for (const term of terms) {
-                const occurrences = haystack.split(term).length - 1;
-                score += occurrences;
-              }
-              return { doc, score };
-            })
-            .filter((item) => item.score > 0 || terms.length === 0)
-            .sort((a, b) => b.score - a.score);
-
-          const matched =
-            scored.length > 0
-              ? [
-                  ...scored.map((s) => s.doc),
-                  ...docs.filter(
-                    (d) =>
-                      d.batesRange !== 'WP-0001' &&
-                      !scored.some((s) => s.doc.id === d.id)
-                  ),
-                ]
-              : docs;
-          resultSummary = `Found ${matched.length} relevant document(s) in matter corpus matching "${query || 'all'}".`;
-          rawOutput = matched
-            .map((d) => {
-              const pageList = d.pages && d.pages.length > 0 ? d.pages : [];
-              const formattedBody =
-                pageList.length > 0
-                  ? pageList
-                      .map((p) => {
-                        const headerBits = [
-                          `Page ${p.pageNumber}`,
-                          p.batesLabel ? `Bates: ${p.batesLabel}` : null,
-                          p.sectionTitle ? `Section: ${p.sectionTitle}` : null,
-                          `¶¶ ${p.paragraphStart}${p.paragraphEnd && p.paragraphEnd !== p.paragraphStart ? `–${p.paragraphEnd}` : ''}`,
-                        ]
-                          .filter(Boolean)
-                          .join(' | ');
-                        return `[${headerBits}]\n${p.text}`;
-                      })
-                      .join('\n\n')
-                  : d.content;
-              return `### DOCUMENT: ${d.title} (${d.fileName})\nBates Range: ${d.batesRange} | Pages: ${d.pageCount}\nContent Excerpt:\n${formattedBody}`;
-            })
-            .join('\n\n---\n\n');
+          if (exhaustive) {
+            const exhaustiveRes = searchMatterRecordExhaustive({
+              query,
+              chunks,
+              docs,
+              tokenBudget,
+            });
+            resultSummary = `Exhaustive record search found ${exhaustiveRes.totalMatchingChunks} matching passage(s) across ${exhaustiveRes.totalMatchingDocuments} document(s) (scanned ${chunks.length} chunks).`;
+            rawOutput = exhaustiveRes.formattedOutput;
+          } else {
+            const ranked = rankCorpusChunks({
+              query,
+              chunks,
+              docs,
+              tokenBudget,
+            });
+            resultSummary = `Retrieved ${ranked.hits.length} ranked excerpt(s) from ${ranked.matchedDocumentIds.length} document(s) (~${ranked.estimatedTokens.toLocaleString()} / ${ranked.tokenBudget.toLocaleString()} tokens) matching "${query || 'all'}".`;
+            rawOutput = ranked.formattedOutput;
+          }
           break;
         }
 
@@ -119,6 +141,7 @@ export class LegalToolExecutor {
             docs.find(
               (d) =>
                 d.id === docId ||
+                d.relativePath === docId ||
                 d.fileName.includes(docId) ||
                 (docId && d.batesRange.toUpperCase().includes(docId.toUpperCase()))
             ) ?? docs[0];
@@ -165,24 +188,50 @@ export class LegalToolExecutor {
               rawOutput = `DOCUMENT: ${target.title}\nFILE: ${target.fileName}\nBATES: ${target.batesRange}\nTOTAL PAGES: ${target.pageCount}\nFILTER NOT FOUND: Requested ${requestedDesc}, which is not indexed in this document.\nAVAILABLE INDEXED PAGES: ${availableSummary || 'none'}`;
             } else {
               const pagesToShow = hasExplicitFilter ? filteredPages : allPages;
-              const formattedPages =
-                pagesToShow.length > 0
-                  ? pagesToShow
-                      .map((p) => {
-                        const headerBits = [
-                          `Page ${p.pageNumber} of ${target.pageCount}`,
-                          p.batesLabel ? `Bates: ${p.batesLabel}` : null,
-                          p.sectionTitle ? `Section: ${p.sectionTitle}` : null,
-                          `¶¶ ${p.paragraphStart}${p.paragraphEnd && p.paragraphEnd !== p.paragraphStart ? `–${p.paragraphEnd}` : ''}`,
-                        ]
-                          .filter(Boolean)
-                          .join(' | ');
-                        return `--- [${headerBits}] ---\n${p.text}`;
-                      })
-                      .join('\n\n')
-                  : target.content;
-              resultSummary = `Read ${pagesToShow.length > 0 ? `${pagesToShow.length} indexed page(s)` : 'full text'} & Bates pinpoints from ${target.title} (${target.batesRange}).`;
-              rawOutput = `DOCUMENT: ${target.title}\nFILE: ${target.fileName}\nBATES: ${target.batesRange}\nTOTAL PAGES: ${target.pageCount}\n\n${formattedPages}`;
+              const configuredBudget = this.db.getPrivacyRoutingSettings().corpusTokenBudget;
+              const readBudget = clampToolTokenBudget(
+                typeof args.tokenBudget === 'number' ? args.tokenBudget : undefined,
+                configuredBudget
+              );
+              let formattedPages: string;
+              let shownCount = 0;
+              let wasTruncated = false;
+
+              if (pagesToShow.length > 0) {
+                const blocks: string[] = [];
+                let usedTokens = 60;
+                for (const p of pagesToShow) {
+                  const headerBits = [
+                    `Page ${p.pageNumber} of ${target.pageCount}`,
+                    p.batesLabel ? `Bates: ${p.batesLabel}` : null,
+                    p.sectionTitle ? `Section: ${p.sectionTitle}` : null,
+                    `¶¶ ${p.paragraphStart}${p.paragraphEnd && p.paragraphEnd !== p.paragraphStart ? `–${p.paragraphEnd}` : ''}`,
+                  ]
+                    .filter(Boolean)
+                    .join(' | ');
+                  const block = `--- [${headerBits}] ---\n${p.text}`;
+                  const blockTokens = estimateTokens(block) + 4;
+                  if (blocks.length > 0 && usedTokens + blockTokens > readBudget) {
+                    wasTruncated = true;
+                    break;
+                  }
+                  blocks.push(block);
+                  usedTokens += blockTokens;
+                  shownCount++;
+                }
+                formattedPages = blocks.join('\n\n');
+                if (wasTruncated) {
+                  formattedPages += `\n\n[Truncated at ${readBudget.toLocaleString()}-token budget after ${shownCount} of ${pagesToShow.length} pages. Specify pageStart/pageEnd to read additional pages.]`;
+                }
+              } else {
+                const maxChars = Math.max(800, (readBudget - 60) * 4);
+                formattedPages =
+                  target.content.length > maxChars
+                    ? `${target.content.slice(0, maxChars)}\n\n[Truncated at ${readBudget.toLocaleString()}-token budget.]`
+                    : target.content;
+              }
+              resultSummary = `Read ${shownCount > 0 ? `${shownCount} indexed page(s)` : 'full text'} & Bates pinpoints from ${target.title} (${target.batesRange}).`;
+              rawOutput = `DOCUMENT: ${target.title}\nFILE: ${target.relativePath || target.fileName}\nBATES: ${target.batesRange}\nTOTAL PAGES: ${target.pageCount}\n\n${formattedPages}`;
             }
           }
           break;

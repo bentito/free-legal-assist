@@ -130,8 +130,10 @@ export class LocalPrivacyModelRouter {
     }
 
     // 3. Anti-mosaic bidirectional scrubbing pass across prompt, discovery excerpts, and ALL system prompts
-    const scrubbedPromptResult = vault.scrub(userPrompt);
+    // Scrub corpus first so any custom Bates prefixes discovered via `Bates Range: PREFIX-NNNN`
+    // are registered before scrubbing userPrompt and systemPrompts.
     const scrubbedCorpusResult = vault.scrub(corpusExcerpts);
+    const scrubbedPromptResult = vault.scrub(userPrompt);
     const scrubbedSystemPrompts = systemPrompts
       ? {
           primarySystemPrompt: vault.scrub(systemPrompts.primarySystemPrompt).scrubbedText,
