@@ -13,6 +13,7 @@ import {
   DesktopUpdateCheckResult,
   DesktopUpdateState,
   DocumentCategory,
+  DocumentExtractionStatus,
   ExportDocxPayload,
   FolderSyncResult,
   LLMProviderId,
@@ -24,6 +25,7 @@ import {
   PreDispatchReviewPayload,
   PrivacyRoutingSettings,
   RoutingDecisionLog,
+  ScannedPdfExtractionResult,
   SystemPromptSettings,
   UpdateMatterPayload,
 } from '../shared/types';
@@ -59,6 +61,7 @@ export interface LexHarnessBridge {
     matterId: string;
     issueId?: string;
     userPrompt: string;
+    searchMatterRecord?: boolean;
     overrideReviewMode?: AdversarialReviewMode;
     overridePracticeAreaId?: PracticeAreaId;
     overridePrimaryProvider?: LLMProviderId;
@@ -69,6 +72,7 @@ export interface LexHarnessBridge {
     matterId: string;
     issueId?: string;
     userPrompt: string;
+    searchMatterRecord?: boolean;
     overrideReviewMode?: AdversarialReviewMode;
     overridePracticeAreaId?: PracticeAreaId;
     overridePrimaryProvider?: LLMProviderId;
@@ -211,12 +215,21 @@ export interface LexHarnessBridge {
     content: string;
     pageCount?: number;
     pages?: ParsedDocumentPage[];
+    extractionStatus?: DocumentExtractionStatus;
+    sourceFilePath?: string;
+    rawPdfBase64?: string;
+    relativePath?: string;
+    exhibitGroup?: string;
   }): Promise<AppBootstrapState>;
   parseDocxBuffer(payload: {
     fileName: string;
     base64Data: string;
   }): Promise<ParsedDocxPreview>;
   pickDocxFile(): Promise<ParsedDocxPreview | null>;
+  extractScannedPdf(payload: { docId: string }): Promise<{
+    extraction: ScannedPdfExtractionResult;
+    state: AppBootstrapState;
+  }>;
   exportDocx(payload: ExportDocxPayload): Promise<{
     saved: boolean;
     filePath?: string;
@@ -339,6 +352,8 @@ const bridge: LexHarnessBridge = {
   createDocument: (payload) => ipcRenderer.invoke('legal:create-document', payload),
   parseDocxBuffer: (payload) => ipcRenderer.invoke('legal:parse-docx-buffer', payload),
   pickDocxFile: () => ipcRenderer.invoke('legal:pick-docx-file'),
+  extractScannedPdf: (payload) =>
+    ipcRenderer.invoke('legal:extract-scanned-pdf', payload),
   exportDocx: (payload) => ipcRenderer.invoke('legal:export-docx', payload),
   updateDocument: (payload) => ipcRenderer.invoke('legal:update-document', payload),
   updateDocumentVersion: (payload) =>

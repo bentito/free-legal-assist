@@ -845,7 +845,7 @@ export class AdversarialCoordinator {
       }
 
       // Custom Matter fallback critics grounded in matter's own documents and jurisdiction
-      const batesMatch = toolContext.match(/Bates Range:\s*([^\n]+)/);
+      const batesMatch = toolContext.match(/Bates Range:\s*([^\n|]+)/);
       const docMatch = toolContext.match(/### DOCUMENT:\s*([^\n]+)/);
       const primaryBates = batesMatch?.[1]?.trim() || 'DOC-0001';
       const primaryDocTitle = docMatch?.[1]?.trim() || matter.name;

@@ -13,6 +13,7 @@ import {
   SUPPORTED_IMPORT_EXTENSIONS,
 } from './tools/DocxParser';
 import { MatterFolderWatcher } from './tools/MatterFolderWatcher';
+import { ScannedPdfExtractor } from './tools/ScannedPdfExtractor';
 import {
   DesktopUpdaterService,
   GITHUB_RELEASES_REPO,
@@ -25,6 +26,7 @@ import {
   ChronologyFact,
   CustomLegalMcpServer,
   DocumentCategory,
+  DocumentExtractionStatus,
   ExportDocxPayload,
   FolderSyncResult,
   LLMProviderId,
@@ -37,6 +39,7 @@ import {
   PracticeAreaId,
   PractitionerProfileId,
   PrivacyRoutingSettings,
+  ScannedPdfExtractionResult,
   SystemPromptSettings,
   UpdateMatterPayload,
 } from '../shared/types';
@@ -45,6 +48,7 @@ let mainWindow: BrowserWindow | null = null;
 let db: LegalDatabase;
 let agentLoop: LegalAgentLoop;
 let folderWatcher: MatterFolderWatcher;
+const scannedPdfExtractor = new ScannedPdfExtractor();
 let updaterService: DesktopUpdaterService;
 let activeMatterId = '';
 
@@ -572,6 +576,7 @@ function registerIpcHandlers(): void {
         matterId: string;
         issueId?: string;
         userPrompt: string;
+        searchMatterRecord?: boolean;
         overrideReviewMode?: AdversarialReviewMode;
         overridePracticeAreaId?: PracticeAreaId;
         overridePrimaryProvider?: LLMProviderId;
@@ -598,6 +603,7 @@ function registerIpcHandlers(): void {
         matterId: string;
         issueId?: string;
         userPrompt: string;
+        searchMatterRecord?: boolean;
         overrideReviewMode?: AdversarialReviewMode;
         overridePracticeAreaId?: PracticeAreaId;
         overridePrimaryProvider?: LLMProviderId;
@@ -754,15 +760,40 @@ function registerIpcHandlers(): void {
         content: string;
         pageCount?: number;
         pages?: ParsedDocumentPage[];
+        extractionStatus?: DocumentExtractionStatus;
+        sourceFilePath?: string;
+        rawPdfBase64?: string;
+        relativePath?: string;
+        exhibitGroup?: string;
       }
     ) => {
       const now = new Date().toISOString();
       const docId = `doc-${Date.now()}`;
+      let persistedSourcePath = payload.sourceFilePath;
+      if (
+        payload.extractionStatus === 'scanned_no_text' &&
+        payload.rawPdfBase64 &&
+        (!persistedSourcePath || !fs.existsSync(persistedSourcePath))
+      ) {
+        try {
+          persistedSourcePath = db.saveDocumentBlob(
+            docId,
+            'pdf',
+            Buffer.from(payload.rawPdfBase64, 'base64')
+          );
+        } catch (err) {
+          console.error('[PDF] Failed persisting scanned PDF blob for extraction:', err);
+        }
+      }
       const doc: MatterDocument = {
         id: docId,
         matterId: payload.matterId,
         title: payload.title,
         fileName: payload.fileName,
+        relativePath: payload.relativePath,
+        exhibitGroup: payload.exhibitGroup,
+        sourceFilePath: persistedSourcePath,
+        extractionStatus: payload.extractionStatus,
         category: payload.category,
         batesRange: payload.batesRange || 'DOC-0001',
         pageCount:
@@ -786,11 +817,13 @@ function registerIpcHandlers(): void {
         createdAt: now,
         updatedAt: now,
       };
-      db.insertDocument(doc);
-      try {
-        await agentLoop.scanMatterDocumentsForConfidentialRoster(payload.matterId);
-      } catch (err) {
-        console.error('[ONNX PII] Failed scanning newly imported document:', err);
+      const inserted = db.insertDocument(doc);
+      if (inserted.extractionStatus !== 'scanned_no_text') {
+        try {
+          await agentLoop.scanMatterDocumentsForConfidentialRoster(payload.matterId);
+        } catch (err) {
+          console.error('[ONNX PII] Failed scanning newly imported document:', err);
+        }
       }
       return buildBootstrapState();
     }
@@ -806,7 +839,13 @@ function registerIpcHandlers(): void {
       }
     ): Promise<ParsedDocxPreview> => {
       const buffer = Buffer.from(payload.base64Data, 'base64');
-      return parseDocumentBuffer(buffer, payload.fileName);
+      const parsed = parseDocumentBuffer(buffer, payload.fileName);
+      return {
+        ...parsed,
+        ...(parsed.extractionStatus === 'scanned_no_text'
+          ? { rawPdfBase64: payload.base64Data }
+          : {}),
+      };
     }
   );
 
@@ -838,7 +877,38 @@ function registerIpcHandlers(): void {
 
       const filePath = result.filePaths[0];
       const buffer = fs.readFileSync(filePath);
-      return parseDocumentBuffer(buffer, path.basename(filePath));
+      const parsed = parseDocumentBuffer(buffer, path.basename(filePath));
+      return {
+        ...parsed,
+        sourceFilePath: filePath,
+      };
+    }
+  );
+
+  ipcMain.handle(
+    'legal:extract-scanned-pdf',
+    async (
+      _event,
+      payload: { docId: string }
+    ): Promise<{
+      extraction: ScannedPdfExtractionResult;
+      state: AppBootstrapState;
+    }> => {
+      const { extraction, document } = await scannedPdfExtractor.extractAndIndexDocument(
+        db,
+        payload.docId
+      );
+      if (extraction.success && document) {
+        try {
+          await agentLoop.scanMatterDocumentsForConfidentialRoster(document.matterId);
+        } catch (err) {
+          console.error('[ONNX PII] Failed scanning extracted PDF document:', err);
+        }
+      }
+      return {
+        extraction,
+        state: buildBootstrapState(),
+      };
     }
   );
 

@@ -1107,6 +1107,8 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
     expect(combinedText).toContain('Synthesize Master Brief');
     expect(combinedText).toContain('Export .docx');
     expect(combinedText).toContain('Tracked Changes');
+    expect(combinedText).toContain('Search Matter Record');
+    expect(combinedText).toContain('Scanned / No Text Layer');
 
     expect(combinedText.toLowerCase()).not.toContain('quiet');
     expect(combinedText.toLowerCase()).not.toContain('vertically resizable');
@@ -2766,5 +2768,190 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
     expect(recovered.adversarialReviews.every((r) => r.status === 'COMPLETED')).toBe(true);
     expect(recovered.citationAudit?.[0]?.holdingMatch).toBe('SUPPORTS_HOLDING');
     expect(recovered.citationAudit?.[0]?.holdingRationale).toContain('AUTH-VT-0001');
+  });
+
+  it('recursively syncs nested subdirectories, preserves exhibitGroup, skips unchanged files, and re-indexes modified files without duplicates (Issue #19)', () => {
+    const syncRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lexharness-issue19-sync-'));
+    try {
+      const matter = db.listMatters()[0];
+      db.updateMatter({
+        matterId: matter.id,
+        name: matter.name,
+        clientName: matter.clientName,
+        matterNumber: matter.matterNumber,
+        practiceArea: matter.practiceArea,
+        jurisdiction: matter.jurisdiction,
+        citationStyle: matter.citationStyle,
+        folderPath: syncRoot,
+      });
+
+      const medDir = path.join(syncRoot, 'Medical Records', 'ER');
+      const bankDir = path.join(syncRoot, 'Bank Statements');
+      const hiddenDir = path.join(syncRoot, '.git');
+      fs.mkdirSync(medDir, { recursive: true });
+      fs.mkdirSync(bankDir, { recursive: true });
+      fs.mkdirSync(hiddenDir, { recursive: true });
+
+      const erFile = path.join(medDir, 'discharge_summary.txt');
+      const bankFile = path.join(bankDir, 'october_ledger.csv');
+      const hiddenFile = path.join(hiddenDir, 'ignored.txt');
+      const lockFile = path.join(medDir, '~$temp_lock.docx');
+
+      fs.writeFileSync(
+        erFile,
+        'ER DISCHARGE SUMMARY\nPatient treated for fractured clavicle and mild concussion.',
+        'utf8'
+      );
+      fs.writeFileSync(
+        bankFile,
+        'Date,Vendor,Amount\n2025-10-04,Regional Medical,1450.00',
+        'utf8'
+      );
+      fs.writeFileSync(hiddenFile, 'Hidden git metadata should never sync.', 'utf8');
+      fs.writeFileSync(lockFile, 'Word lock file should never sync.', 'utf8');
+
+      const watcher = new MatterFolderWatcher(db);
+      const firstSync = watcher.syncMatterFolder(matter.id);
+      expect(firstSync.folderExists).toBe(true);
+      expect(firstSync.newDocuments).toHaveLength(2);
+      expect(firstSync.updatedCount).toBe(0);
+
+      const docsAfterFirst = db.listDocuments(matter.id);
+      const erDoc = docsAfterFirst.find((d) => d.fileName === 'discharge_summary.txt');
+      const bankDoc = docsAfterFirst.find((d) => d.fileName === 'october_ledger.csv');
+      expect(erDoc?.relativePath).toBe('Medical Records/ER/discharge_summary.txt');
+      expect(erDoc?.exhibitGroup).toBe('Medical Records / ER');
+      expect(erDoc?.contentSha256).toBeTruthy();
+      expect(bankDoc?.relativePath).toBe('Bank Statements/october_ledger.csv');
+      expect(bankDoc?.exhibitGroup).toBe('Bank Statements');
+      expect(docsAfterFirst.some((d) => d.fileName === 'ignored.txt')).toBe(false);
+      expect(docsAfterFirst.some((d) => d.fileName.startsWith('~$'))).toBe(false);
+
+      // Re-syncing unchanged files creates zero updates and zero duplicates
+      const countBefore = docsAfterFirst.length;
+      const secondSync = watcher.syncMatterFolder(matter.id);
+      expect(secondSync.syncedCount).toBe(0);
+      expect(secondSync.newDocuments).toHaveLength(0);
+      expect(secondSync.updatedCount).toBe(0);
+      expect(secondSync.skippedCount).toBe(2);
+      expect(db.listDocuments(matter.id)).toHaveLength(countBefore);
+
+      // Modify nested file content (and bump mtime) -> re-indexes in place with same doc ID
+      const updatedContent =
+        'ER DISCHARGE SUMMARY (AMENDED)\nUpdated radiology note confirms torn rotator cuff and fractured clavicle.';
+      fs.writeFileSync(erFile, updatedContent, 'utf8');
+      const futureTime = new Date(Date.now() + 5000);
+      fs.utimesSync(erFile, futureTime, futureTime);
+
+      const thirdSync = watcher.syncMatterFolder(matter.id);
+      expect(thirdSync.newDocuments).toHaveLength(0);
+      expect(thirdSync.updatedCount).toBe(1);
+      expect(thirdSync.syncedCount).toBe(1);
+      expect(db.listDocuments(matter.id)).toHaveLength(countBefore);
+
+      const refreshedErDoc = db.getDocument(erDoc!.id);
+      expect(refreshedErDoc?.content).toContain('torn rotator cuff');
+      expect(refreshedErDoc?.contentSha256).not.toBe(erDoc?.contentSha256);
+
+      // Verify document_chunks updated cleanly for the modified file
+      const erChunks = db.listDocumentChunksForDocument(erDoc!.id);
+      expect(erChunks.some((c) => c.text.includes('torn rotator cuff'))).toBe(true);
+    } finally {
+      fs.rmSync(syncRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('executes multi-step retrieval (list_matter_documents + search_matter_corpus + read_document_pages), respects corpusTokenBudget, and runs exhaustive Search Matter Record (Issue #19)', async () => {
+    const matter = db.listMatters()[0];
+    // Configure explicit 8,000-token corpus budget and verify persistence
+    const savedPrivacy = db.savePrivacyRoutingSettings({ corpusTokenBudget: 8000 });
+    expect(savedPrivacy.corpusTokenBudget).toBe(8000);
+    expect(db.getPrivacyRoutingSettings().corpusTokenBudget).toBe(8000);
+
+    const now = new Date().toISOString();
+    // Insert a multi-page production with scattered mentions of "bank wire transfer" plus a scanned PDF stub
+    const filler = 'General discovery correspondence and routine calendar scheduling notice without financial detail. '.repeat(20);
+    const pages = Array.from({ length: 12 }, (_, idx) => {
+      const pageNum = idx + 1;
+      const batesLabel = `FIN-${String(pageNum).padStart(4, '0')}`;
+      const hasHit = pageNum === 2 || pageNum === 7 || pageNum === 12;
+      return {
+        id: `doc-fin-p${pageNum}`,
+        documentId: 'doc-fin-ledger',
+        pageNumber: pageNum,
+        batesLabel,
+        paragraphStart: 1,
+        paragraphEnd: 2,
+        text: hasHit
+          ? `${batesLabel} LEDGER ENTRY: Unauthorized bank wire transfer of $${pageNum * 1000} recorded on page ${pageNum}.\n${filler}`
+          : `${batesLabel} ROUTINE LOG:\n${filler}`,
+      };
+    });
+
+    db.insertDocument({
+      id: 'doc-fin-ledger',
+      matterId: matter.id,
+      title: 'Financial Production Ledger',
+      fileName: 'Financial_Production_Ledger.pdf',
+      exhibitGroup: 'Bank Records',
+      category: 'EXHIBIT',
+      batesRange: 'FIN-0001–FIN-0012',
+      pageCount: 12,
+      summary: '12-page financial ledger.',
+      content: pages.map((p) => p.text).join('\n\n'),
+      pages,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    db.insertDocument({
+      id: 'doc-scanned-bank-stub',
+      matterId: matter.id,
+      title: 'Scanned Bank Deposit Slip',
+      fileName: 'Scanned_Deposit_Slip.pdf',
+      extractionStatus: 'scanned_no_text',
+      category: 'EXHIBIT',
+      batesRange: 'SCAN-0001',
+      pageCount: 1,
+      summary: 'Scanned PDF without an embedded text layer.',
+      content: '# Scanned Bank Deposit Slip\n\n[Note: This PDF appears to be a scanned image without an embedded text layer.]',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    // 1. Standard multi-step turn citing explicit Bates FIN-0007 triggers list_matter_documents + search_matter_corpus + read_document_pages
+    const loop = new LegalAgentLoop(db);
+    const stdTurn = await loop.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Review the unauthorized bank wire transfer and inspect FIN-0007 in detail.',
+      overrideReviewMode: 'direct_bypass',
+    });
+
+    const toolNames = stdTurn.assistantMessage.toolCalls.map((t) => t.toolName);
+    expect(toolNames).toContain('list_matter_documents');
+    expect(toolNames).toContain('search_matter_corpus');
+    expect(toolNames).toContain('read_document_pages');
+
+    const manifestTool = stdTurn.assistantMessage.toolCalls.find(
+      (t) => t.toolName === 'list_matter_documents'
+    );
+    expect(manifestTool?.rawOutput).toContain('[SCANNED / NO TEXT LAYER]');
+
+    const pageReadTool = stdTurn.assistantMessage.toolCalls.find(
+      (t) => t.toolName === 'read_document_pages'
+    );
+    expect(pageReadTool?.rawOutput).toContain('FIN-0007');
+
+    // 2. Exhaustive Search Matter Record mode finds ALL 3 pages (FIN-0002, FIN-0007, FIN-0012) and notes scanned PDF
+    const exhaustiveTurn = await loop.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Find every occurrence of "bank wire transfer"',
+      searchMatterRecord: true,
+      overrideReviewMode: 'direct_bypass',
+    });
+    expect(exhaustiveTurn.assistantMessage.content).toContain('FIN-0002');
+    expect(exhaustiveTurn.assistantMessage.content).toContain('FIN-0007');
+    expect(exhaustiveTurn.assistantMessage.content).toContain('FIN-0012');
+    expect(exhaustiveTurn.assistantMessage.content).toContain('Scanned PDF Notice');
   });
 });

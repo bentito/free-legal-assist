@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -53,6 +54,114 @@ export function inferCategoryFromFileName(fileName: string): DocumentCategory {
   return 'EXHIBIT';
 }
 
+interface DiscoveredFolderFile {
+  fullPath: string;
+  fileName: string;
+  relativePath: string;
+  exhibitGroup?: string;
+  mtimeMs: number;
+}
+
+function normalizeRelativePath(relPath: string): string {
+  return relPath.split(path.sep).join('/').replace(/^\/+/, '');
+}
+
+function formatExhibitGroup(relativePath: string): string | undefined {
+  const dir = path.posix.dirname(relativePath);
+  if (!dir || dir === '.') return undefined;
+  return dir
+    .split('/')
+    .map((seg) => seg.trim())
+    .filter(Boolean)
+    .join(' / ');
+}
+
+function shouldSkipEntryName(name: string): boolean {
+  return (
+    name.startsWith('.') ||
+    name.startsWith('~$') ||
+    name === 'node_modules' ||
+    name === '__MACOSX'
+  );
+}
+
+function collectSupportedFilesRecursively(
+  rootDir: string
+): DiscoveredFolderFile[] {
+  const discovered: DiscoveredFolderFile[] = [];
+  const visitedDirs = new Set<string>();
+
+  const walk = (currentDir: string) => {
+    let realDir = currentDir;
+    try {
+      realDir = fs.realpathSync(currentDir);
+    } catch {
+      return;
+    }
+    if (visitedDirs.has(realDir)) return;
+    visitedDirs.add(realDir);
+
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (shouldSkipEntryName(entry.name)) continue;
+      const fullPath = path.join(currentDir, entry.name);
+
+      if (entry.isDirectory()) {
+        walk(fullPath);
+        continue;
+      }
+
+      if (entry.isSymbolicLink()) {
+        try {
+          const stat = fs.statSync(fullPath);
+          if (stat.isDirectory()) {
+            walk(fullPath);
+            continue;
+          }
+          if (stat.isFile() && isSupportedImportExtension(entry.name)) {
+            const rel = normalizeRelativePath(path.relative(rootDir, fullPath));
+            discovered.push({
+              fullPath,
+              fileName: entry.name,
+              relativePath: rel,
+              exhibitGroup: formatExhibitGroup(rel),
+              mtimeMs: Math.trunc(stat.mtimeMs),
+            });
+          }
+        } catch {
+          // Ignore broken symlinks
+        }
+        continue;
+      }
+
+      if (entry.isFile() && isSupportedImportExtension(entry.name)) {
+        try {
+          const stat = fs.statSync(fullPath);
+          const rel = normalizeRelativePath(path.relative(rootDir, fullPath));
+          discovered.push({
+            fullPath,
+            fileName: entry.name,
+            relativePath: rel,
+            exhibitGroup: formatExhibitGroup(rel),
+            mtimeMs: Math.trunc(stat.mtimeMs),
+          });
+        } catch {
+          // Ignore unreadable or transient files
+        }
+      }
+    }
+  };
+
+  walk(rootDir);
+  return discovered.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+}
+
 export class MatterFolderWatcher {
   private activeWatcher: fs.FSWatcher | null = null;
   private watchedMatterId: string | null = null;
@@ -94,8 +203,9 @@ export class MatterFolderWatcher {
   }
 
   /**
-   * Scans the matter's linked local folder and automatically indexes any newly discovered
-   * supported documents (.docx, .pdf, .txt, .md, .rtf, .csv, .xlsx) into SQLite.
+   * Recursively scans the matter's linked local folder, preserves relative subfolder
+   * paths as exhibit groups, indexes new supported files, and incrementally re-indexes
+   * modified files via mtime + SHA-256 content hash without creating duplicates.
    */
   syncMatterFolder(matterId: string): FolderSyncResult {
     const matter = this.db.getMatter(matterId);
@@ -105,7 +215,10 @@ export class MatterFolderWatcher {
         resolvedPath: '',
         folderExists: false,
         syncedCount: 0,
+        updatedCount: 0,
+        skippedCount: 0,
         newDocuments: [],
+        updatedDocuments: [],
       };
     }
 
@@ -116,7 +229,10 @@ export class MatterFolderWatcher {
         resolvedPath,
         folderExists: false,
         syncedCount: 0,
+        updatedCount: 0,
+        skippedCount: 0,
         newDocuments: [],
+        updatedDocuments: [],
       };
     }
 
@@ -133,49 +249,132 @@ export class MatterFolderWatcher {
         resolvedPath,
         folderExists: false,
         syncedCount: 0,
+        updatedCount: 0,
+        skippedCount: 0,
         newDocuments: [],
+        updatedDocuments: [],
       };
     }
 
-    let entries: fs.Dirent[] = [];
-    try {
-      entries = fs.readdirSync(resolvedPath, { withFileTypes: true });
-    } catch {
-      return {
-        matterId,
-        resolvedPath,
-        folderExists: false,
-        syncedCount: 0,
-        newDocuments: [],
-      };
-    }
-
+    const discoveredFiles = collectSupportedFilesRecursively(resolvedPath);
     const existingDocs = this.db.listDocuments(matterId);
-    const existingFileNames = new Set(
-      existingDocs.map((d) => d.fileName.trim().toLowerCase())
-    );
 
-    const candidateFiles = entries
-      .filter(
-        (entry) =>
-          entry.isFile() &&
-          !entry.name.startsWith('.') &&
-          !entry.name.startsWith('~$') &&
-          isSupportedImportExtension(entry.name) &&
-          !existingFileNames.has(entry.name.trim().toLowerCase())
-      )
-      .sort((a, b) => a.name.localeCompare(b.name));
+    const existingByRelativePath = new Map<string, MatterDocument>();
+    const existingLegacyByFileName = new Map<string, MatterDocument>();
+    for (const doc of existingDocs) {
+      if (doc.relativePath) {
+        existingByRelativePath.set(doc.relativePath.trim().toLowerCase(), doc);
+      } else {
+        const key = doc.fileName.trim().toLowerCase();
+        if (!existingLegacyByFileName.has(key)) {
+          existingLegacyByFileName.set(key, doc);
+        }
+      }
+    }
 
     const newDocuments: MatterDocument[] = [];
+    const updatedDocuments: MatterDocument[] = [];
+    let skippedCount = 0;
+
     const trackedDocsForBates: Array<Pick<MatterDocument, 'batesRange'>> = [
       ...existingDocs,
     ];
 
-    for (const entry of candidateFiles) {
-      const fullPath = path.join(resolvedPath, entry.name);
+    for (const entry of discoveredFiles) {
+      const relKey = entry.relativePath.trim().toLowerCase();
+      const nameKey = entry.fileName.trim().toLowerCase();
+      const existingMatch =
+        existingByRelativePath.get(relKey) ??
+        (!entry.exhibitGroup ? existingLegacyByFileName.get(nameKey) : undefined);
+
       try {
-        const buffer = fs.readFileSync(fullPath);
-        const parsed = parseDocumentBuffer(buffer, entry.name);
+        if (existingMatch) {
+          // Fast-path: identical mtime and already hashed -> unchanged
+          if (
+            existingMatch.fileMtimeMs !== undefined &&
+            existingMatch.fileMtimeMs === entry.mtimeMs &&
+            existingMatch.contentSha256 &&
+            existingMatch.relativePath === entry.relativePath
+          ) {
+            skippedCount++;
+            continue;
+          }
+
+          const buffer = fs.readFileSync(entry.fullPath);
+          const contentSha256 = crypto
+            .createHash('sha256')
+            .update(buffer)
+            .digest('hex');
+
+          // Content hash unchanged (e.g., mtime touched or legacy doc gaining hash metadata)
+          if (
+            existingMatch.contentSha256 &&
+            existingMatch.contentSha256 === contentSha256
+          ) {
+            this.db.updateDocument(existingMatch.id, {
+              relativePath: entry.relativePath,
+              exhibitGroup: entry.exhibitGroup,
+              sourceFilePath: entry.fullPath,
+              fileMtimeMs: entry.mtimeMs,
+              contentSha256,
+            });
+            skippedCount++;
+            continue;
+          }
+
+          const parsed = parseDocumentBuffer(buffer, entry.fileName);
+
+          // Legacy doc without stored hash whose parsed text is identical: backfill hash without reporting spurious update
+          if (
+            !existingMatch.contentSha256 &&
+            parsed.content === existingMatch.content
+          ) {
+            this.db.updateDocument(existingMatch.id, {
+              relativePath: entry.relativePath,
+              exhibitGroup: entry.exhibitGroup,
+              sourceFilePath: entry.fullPath,
+              fileMtimeMs: entry.mtimeMs,
+              contentSha256,
+              extractionStatus: parsed.extractionStatus,
+            });
+            skippedCount++;
+            continue;
+          }
+
+          // File was genuinely modified: re-index pages and chunks in place (zero duplicates)
+          const updatedDoc = this.db.updateDocument(existingMatch.id, {
+            title: parsed.suggestedTitle || existingMatch.title || entry.fileName,
+            content: parsed.content,
+            summary:
+              parsed.summary ||
+              parsed.content.replace(/\s+/g, ' ').trim().slice(0, 140) ||
+              `Re-indexed from matter folder (${entry.relativePath})`,
+            pageCount: Math.max(
+              1,
+              parsed.pageCount || Math.ceil(parsed.content.length / 1800)
+            ),
+            pages: parsed.pages,
+            relativePath: entry.relativePath,
+            exhibitGroup: entry.exhibitGroup,
+            sourceFilePath: entry.fullPath,
+            fileMtimeMs: entry.mtimeMs,
+            contentSha256,
+            extractionStatus: parsed.extractionStatus,
+          });
+          if (updatedDoc) {
+            existingByRelativePath.set(relKey, updatedDoc);
+            updatedDocuments.push(updatedDoc);
+          }
+          continue;
+        }
+
+        // Brand-new file discovered (top-level or nested subfolder)
+        const buffer = fs.readFileSync(entry.fullPath);
+        const contentSha256 = crypto
+          .createHash('sha256')
+          .update(buffer)
+          .digest('hex');
+        const parsed = parseDocumentBuffer(buffer, entry.fileName);
         const now = new Date().toISOString();
         const batesRange = computeAutoBatesRange(trackedDocsForBates, parsed.pages);
         trackedDocsForBates.push({ batesRange });
@@ -184,9 +383,15 @@ export class MatterFolderWatcher {
         const newDoc: MatterDocument = {
           id: docId,
           matterId,
-          title: parsed.suggestedTitle || entry.name,
-          fileName: entry.name,
-          category: inferCategoryFromFileName(entry.name),
+          title: parsed.suggestedTitle || entry.fileName,
+          fileName: entry.fileName,
+          relativePath: entry.relativePath,
+          exhibitGroup: entry.exhibitGroup,
+          sourceFilePath: entry.fullPath,
+          fileMtimeMs: entry.mtimeMs,
+          contentSha256,
+          extractionStatus: parsed.extractionStatus,
+          category: inferCategoryFromFileName(entry.relativePath),
           batesRange,
           pageCount: Math.max(
             1,
@@ -195,7 +400,7 @@ export class MatterFolderWatcher {
           summary:
             parsed.summary ||
             parsed.content.replace(/\s+/g, ' ').trim().slice(0, 140) ||
-            `Auto-synced from matter folder (${entry.name})`,
+            `Auto-synced from matter folder (${entry.relativePath})`,
           content: parsed.content,
           pages: parsed.pages?.map((p) => ({
             id: `${docId}-p${p.pageNumber}`,
@@ -211,9 +416,9 @@ export class MatterFolderWatcher {
           updatedAt: now,
         };
 
-        this.db.insertDocument(newDoc);
-        existingFileNames.add(entry.name.trim().toLowerCase());
-        newDocuments.push(newDoc);
+        const inserted = this.db.insertDocument(newDoc);
+        existingByRelativePath.set(relKey, inserted);
+        newDocuments.push(inserted);
       } catch {
         // Skip unreadable or malformed partial downloads
       }
@@ -223,14 +428,17 @@ export class MatterFolderWatcher {
       matterId,
       resolvedPath,
       folderExists: true,
-      syncedCount: newDocuments.length,
+      syncedCount: newDocuments.length + updatedDocuments.length,
+      updatedCount: updatedDocuments.length,
+      skippedCount,
       newDocuments,
+      updatedDocuments,
     };
   }
 
   /**
-   * Runs an initial sync on the matter's folder and starts a live filesystem watcher
-   * (`fs.watch`) if the directory exists on disk.
+   * Runs an initial recursive sync on the matter's folder and starts a live
+   * recursive filesystem watcher (`fs.watch`) if the directory exists on disk.
    */
   watchMatter(
     matterId: string,
@@ -246,29 +454,43 @@ export class MatterFolderWatcher {
       return initial;
     }
 
+    const handleWatchEvent = (_eventType: string, filename: string | Buffer | null) => {
+      if (filename) {
+        const nameStr = String(filename);
+        const base = path.basename(nameStr);
+        if (shouldSkipEntryName(base)) {
+          return;
+        }
+      }
+      if (this.debounceTimer) {
+        clearTimeout(this.debounceTimer);
+      }
+      this.debounceTimer = setTimeout(() => {
+        this.debounceTimer = null;
+        if (!this.watchedMatterId) return;
+        const res = this.syncMatterFolder(this.watchedMatterId);
+        if (res.syncedCount > 0) {
+          onAutoSynced?.(res);
+        }
+      }, this.debounceMs);
+    };
+
     try {
       this.watchedMatterId = matterId;
       this.watchedPath = initial.resolvedPath;
-      this.activeWatcher = fs.watch(
-        initial.resolvedPath,
-        { persistent: false },
-        (_eventType, filename) => {
-          if (filename && (filename.startsWith('.') || filename.startsWith('~$'))) {
-            return;
-          }
-          if (this.debounceTimer) {
-            clearTimeout(this.debounceTimer);
-          }
-          this.debounceTimer = setTimeout(() => {
-            this.debounceTimer = null;
-            if (!this.watchedMatterId) return;
-            const res = this.syncMatterFolder(this.watchedMatterId);
-            if (res.syncedCount > 0) {
-              onAutoSynced?.(res);
-            }
-          }, this.debounceMs);
-        }
-      );
+      try {
+        this.activeWatcher = fs.watch(
+          initial.resolvedPath,
+          { persistent: false, recursive: true },
+          handleWatchEvent
+        );
+      } catch {
+        this.activeWatcher = fs.watch(
+          initial.resolvedPath,
+          { persistent: false },
+          handleWatchEvent
+        );
+      }
       this.activeWatcher.on('error', () => {
         this.stopWatching();
       });

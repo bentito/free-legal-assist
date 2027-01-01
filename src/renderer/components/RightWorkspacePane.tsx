@@ -3,6 +3,7 @@ import {
   AdversarialConfig,
   ChronologyFact,
   DocumentCategory,
+  DocumentExtractionStatus,
   DocumentPageAnchor,
   DocumentVersion,
   Matter,
@@ -10,6 +11,7 @@ import {
   MatterIssue,
   ParsedDocumentPage,
   ParsedDocxPreview,
+  ScannedPdfExtractionResult,
   SourceVerificationTarget,
 } from '../../shared/types';
 import {
@@ -76,7 +78,13 @@ interface RightWorkspacePaneProps {
     content: string;
     pageCount?: number;
     pages?: ParsedDocumentPage[];
+    extractionStatus?: DocumentExtractionStatus;
+    sourceFilePath?: string;
+    rawPdfBase64?: string;
+    relativePath?: string;
+    exhibitGroup?: string;
   }) => Promise<void>;
+  onExtractScannedPdf?: (docId: string) => Promise<ScannedPdfExtractionResult | null>;
   onUpdateDocument?: (payload: {
     docId: string;
     title?: string;
@@ -212,6 +220,7 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
   onEditMatter,
   onConfigureAgents,
   onCreateDocument,
+  onExtractScannedPdf,
   onUpdateDocument,
   onUpdateDocumentVersion,
   onRequestReview,
@@ -249,7 +258,48 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
   const [isDraggingDocx, setIsDraggingDocx] = useState(false);
   const [isExportingDocx, setIsExportingDocx] = useState(false);
   const [docxExportNotice, setDocxExportNotice] = useState<string | null>(null);
+  const [extractingDocId, setExtractingDocId] = useState<string | null>(null);
+  const [extractionFeedback, setExtractionFeedback] = useState<{
+    docId: string;
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleExtractScannedClick = async (doc: MatterDocument) => {
+    if (!onExtractScannedPdf || extractingDocId) return;
+    setExtractingDocId(doc.id);
+    setExtractionFeedback(null);
+    try {
+      const res = await onExtractScannedPdf(doc.id);
+      if (res?.success) {
+        setExtractionFeedback({
+          docId: doc.id,
+          ok: true,
+          message: `Extracted text from ${res.pagesExtracted} page(s) (${res.charactersExtracted.toLocaleString()} characters) and indexed for search.`,
+        });
+      } else {
+        setExtractionFeedback({
+          docId: doc.id,
+          ok: false,
+          message:
+            res?.errorMessage ||
+            'Local text extraction could not recover text from this PDF.',
+        });
+      }
+    } catch (err) {
+      setExtractionFeedback({
+        docId: doc.id,
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Local text extraction failed.',
+      });
+    } finally {
+      setExtractingDocId(null);
+    }
+  };
 
   const handleExportDocx = async (payload: {
     title: string;
@@ -291,6 +341,9 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
       content: parsed.content,
       pageCount: parsed.pageCount,
       pages: parsed.pages,
+      extractionStatus: parsed.extractionStatus,
+      sourceFilePath: parsed.sourceFilePath,
+      rawPdfBase64: parsed.rawPdfBase64,
     });
     setDocxPreviewMeta(parsed);
     setDocxError(null);
@@ -1499,29 +1552,48 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
                   )}
 
                   <div className="space-y-1">
-                    {documents.map((doc) => (
-                      <button
-                        key={doc.id}
-                        onClick={() => onSelectDoc(doc.id)}
-                        className={`w-full px-3 py-2 rounded-lg text-left transition cursor-pointer ${
-                          activeDoc?.id === doc.id
-                            ? 'bg-white/[0.07] text-zinc-100'
-                            : 'hover:bg-white/[0.03] text-zinc-400'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <FileText className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                            <span className="text-xs font-medium truncate">
-                              {doc.title}
+                    {documents.map((doc) => {
+                      const isScannedNoText =
+                        doc.extractionStatus === 'scanned_no_text';
+                      return (
+                        <button
+                          key={doc.id}
+                          onClick={() => onSelectDoc(doc.id)}
+                          className={`w-full px-3 py-2 rounded-lg text-left transition cursor-pointer ${
+                            activeDoc?.id === doc.id
+                              ? 'bg-white/[0.07] text-zinc-100'
+                              : 'hover:bg-white/[0.03] text-zinc-400'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <FileText className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                              <span className="text-xs font-medium truncate">
+                                {doc.title}
+                              </span>
+                            </div>
+                            <span className="text-[10px] font-mono text-zinc-500 shrink-0">
+                              {doc.batesRange}
                             </span>
                           </div>
-                          <span className="text-[10px] font-mono text-zinc-500 shrink-0">
-                            {doc.batesRange}
-                          </span>
-                        </div>
-                      </button>
-                    ))}
+                          {(doc.exhibitGroup || isScannedNoText) && (
+                            <div className="mt-1 pl-5 flex flex-wrap items-center gap-1.5">
+                              {doc.exhibitGroup && (
+                                <span className="text-[10px] text-zinc-500 truncate max-w-[180px]">
+                                  {doc.exhibitGroup}
+                                </span>
+                              )}
+                              {isScannedNoText && (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[9.5px] font-medium">
+                                  <AlertCircle className="w-2.5 h-2.5 shrink-0" />
+                                  <span>Scanned / No Text Layer</span>
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
                   </div>
 
                   {activeDoc && (
@@ -1651,6 +1723,64 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
                         />
                       ) : (
                         <div className="space-y-2">
+                          {/* Scanned PDF / No Text Layer Warning & One-Click Local Text Extraction */}
+                          {activeDoc.extractionStatus === 'scanned_no_text' && (
+                            <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 space-y-2 text-[11px]">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-start gap-2 min-w-0">
+                                  <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                                  <div className="space-y-0.5">
+                                    <div className="font-medium text-amber-200">
+                                      Scanned / No Text Layer
+                                    </div>
+                                    <p className="text-[10.5px] text-amber-200/80 leading-snug">
+                                      This PDF has no embedded text layer and is excluded from matter searches until text is extracted locally on your computer.
+                                    </p>
+                                  </div>
+                                </div>
+                                {onExtractScannedPdf && (
+                                  <button
+                                    type="button"
+                                    disabled={extractingDocId === activeDoc.id}
+                                    onClick={() => handleExtractScannedClick(activeDoc)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-400 hover:bg-amber-300 text-zinc-950 font-semibold text-[10.5px] transition cursor-pointer shrink-0 disabled:opacity-60"
+                                  >
+                                    {extractingDocId === activeDoc.id ? (
+                                      <>
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                        <span>Extracting...</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <FileSearch className="w-3 h-3" />
+                                        <span>Extract Text</span>
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          {extractionFeedback && extractionFeedback.docId === activeDoc.id && (
+                            <div
+                              className={`p-2 rounded-lg border text-[10.5px] flex items-center justify-between gap-2 ${
+                                extractionFeedback.ok
+                                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                                  : 'bg-rose-950/30 border-rose-500/30 text-rose-200'
+                              }`}
+                            >
+                              <span>{extractionFeedback.message}</span>
+                              <button
+                                type="button"
+                                onClick={() => setExtractionFeedback(null)}
+                                className="text-zinc-400 hover:text-zinc-200 shrink-0"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
+
                           {/* Verification Jump Banner & Quote Fidelity Indicator */}
                           {activeSourceForDoc && (
                             <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/30 space-y-1 text-[11px]">

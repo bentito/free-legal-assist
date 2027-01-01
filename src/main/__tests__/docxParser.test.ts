@@ -9,7 +9,13 @@ import {
   extractZipEntries,
   parseDocumentBuffer,
   parseDocxBuffer,
+  parsePdfBuffer,
 } from '../tools/DocxParser';
+import {
+  estimateTokens,
+  searchMatterRecordExhaustive,
+} from '../tools/CorpusSearchIndex';
+import { ScannedPdfExtractor } from '../tools/ScannedPdfExtractor';
 import { LegalDatabase } from '../db/database';
 import { LegalToolExecutor } from '../tools/LegalToolExecutor';
 
@@ -713,6 +719,234 @@ describe('Multi-format document & exhibit ingestion (.txt, .csv, .xlsx, .rtf, .p
     expect(docXml).not.toContain('<w:del ');
     expect(docXml).toContain('Shanice Burks brings this action in Shelby County Circuit Court');
     expect(docXml).not.toContain('**');
+  });
+});
+
+describe('Large-corpus chunked search, token budgeting, and scanned-PDF recovery (Issue #19)', () => {
+  it('flags scanned image-only PDFs as scanned_no_text, excludes stub from search chunks, and indexes recovered text via ScannedPdfExtractor', async () => {
+    // Minimal scanned image-only PDF (has /Subtype /Image XObject and zero text operators)
+    const scannedPdf = Buffer.from(
+      [
+        '%PDF-1.4',
+        '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+        '2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj',
+        '3 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 5 0 R >> >> >> endobj',
+        '4 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 5 0 R >> >> >> endobj',
+        '5 0 obj << /Type /XObject /Subtype /Image /Width 100 /Height 100 /Length 4 >> stream\n\x00\x01\x02\x03\nendstream endobj',
+        '%%EOF',
+      ].join('\n'),
+      'latin1'
+    );
+
+    const parsed = parsePdfBuffer(scannedPdf, 'Police_Report_Scan.pdf');
+    expect(parsed.extractionStatus).toBe('scanned_no_text');
+    expect(parsed.needsTextExtraction).toBe(true);
+    expect(parsed.pageCount).toBe(2);
+    expect(parsed.summary).toContain('Scanned PDF');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexharness-issue19-ocr-'));
+    try {
+      const db = new LegalDatabase(tmpDir);
+      await db.initialize();
+      const matterId = db.listMatters()[0].id;
+      const pdfPath = path.join(tmpDir, 'Police_Report_Scan.pdf');
+      fs.writeFileSync(pdfPath, scannedPdf);
+
+      const now = new Date().toISOString();
+      const inserted = db.insertDocument({
+        id: 'doc-scanned-police-01',
+        matterId,
+        title: parsed.suggestedTitle,
+        fileName: parsed.fileName,
+        sourceFilePath: pdfPath,
+        extractionStatus: parsed.extractionStatus,
+        category: 'EXHIBIT',
+        batesRange: 'PD-0001–PD-0002',
+        pageCount: parsed.pageCount,
+        summary: parsed.summary,
+        content: parsed.content,
+        pages: parsed.pages.map((p) => ({
+          id: `doc-scanned-police-01-p${p.pageNumber}`,
+          documentId: 'doc-scanned-police-01',
+          ...p,
+        })),
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      expect(inserted.extractionStatus).toBe('scanned_no_text');
+      // Scanned stub should NOT pollute document_chunks
+      expect(db.listDocumentChunksForDocument(inserted.id)).toHaveLength(0);
+
+      // Run ScannedPdfExtractor with injected mock OS runner (verifying cwd stays inside storageDir)
+      let observedCwd = '';
+      const extractor = new ScannedPdfExtractor({
+        platform: 'darwin',
+        execRunner: async (_cmd, _args, opts) => {
+          observedCwd = opts.cwd;
+          return {
+            stdout: JSON.stringify([
+              {
+                pageNumber: 1,
+                text: 'BURLINGTON POLICE DEPARTMENT INCIDENT REPORT\nPD-0001\nResponding officer observed severe left ankle injury at 21:15.',
+              },
+              {
+                pageNumber: 2,
+                text: 'SUPPLEMENTAL WITNESS STATEMENT\nPD-0002\nEmergency medical crew immobilized the ankle injury prior to transport.',
+              },
+            ]),
+            stderr: '',
+          };
+        },
+      });
+
+      const { extraction, document } = await extractor.extractAndIndexDocument(
+        db,
+        inserted.id
+      );
+
+      expect(extraction.success).toBe(true);
+      expect(extraction.engine).toBe('macos_vision');
+      expect(extraction.pagesExtracted).toBe(2);
+      expect(observedCwd.startsWith(tmpDir)).toBe(true);
+      expect(document?.extractionStatus).toBe('extracted');
+      expect(document?.pages?.length).toBe(2);
+      expect(document?.pages?.[0].batesLabel).toBe('PD-0001');
+      expect(document?.pages?.[1].batesLabel).toBe('PD-0002');
+
+      // Chunks are now indexed and immediately searchable with exact page & Bates pinpoints
+      const chunks = db.listDocumentChunksForDocument(inserted.id);
+      expect(chunks.length).toBeGreaterThanOrEqual(2);
+
+      const executor = new LegalToolExecutor(db);
+      const searchRes = await executor.executeTool(
+        matterId,
+        'search_matter_corpus',
+        { query: 'left ankle injury' },
+        'test-model'
+      );
+      expect(searchRes.status).toBe('completed');
+      expect(searchRes.rawOutput).toContain('PD-0001');
+      expect(searchRes.rawOutput).toContain('Page 1 of 2');
+      expect(searchRes.rawOutput).toContain('left ankle injury');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles a 1,000-page / >5 MB multi-exhibit production strictly within token budget and finds every needle in exhaustive mode', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexharness-issue19-1000p-'));
+    try {
+      const db = new LegalDatabase(tmpDir);
+      await db.initialize();
+      const now = new Date().toISOString();
+      const matterId = 'matter-large-production-19';
+      db.insertMatter({
+        id: matterId,
+        name: 'Estate of Rivera v. Regional Health',
+        clientName: 'Elena Rivera',
+        matterNumber: '26-CV-09001',
+        practiceArea: 'general_litigation',
+        jurisdiction: 'Vermont Superior Court',
+        citationStyle: 'The Bluebook (21st Ed.)',
+        folderPath: tmpDir,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      // Build 50 exhibits x 20 pages = 1,000 pages totaling >5.5 MB of realistic discovery text
+      const fillerSentence =
+        'Routine nursing chart observation noting stable vitals, standard medication reconciliation, and administrative billing confirmation without acute neurological complaint. ';
+      const basePageFiller = fillerSentence.repeat(35); // ~5,700 chars per page -> >5.7 MB total across 1,000 pages
+      const needleTargets = new Map<string, string>([
+        ['1-12', 'Patient presented with acute right ankle injury following staircase fall on October 3.'],
+        ['14-7', 'Orthopedic consult confirmed persistent ankle injury requiring surgical fixation.'],
+        ['27-19', 'Physical therapy discharge note documented residual ankle injury weakness and gait limp.'],
+        ['41-3', 'Independent medical exam disputed causation of the ankle injury cited in prior chart.'],
+        ['50-20', 'Final billing ledger itemizes imaging charges directly linked to the ankle injury.'],
+      ]);
+
+      let totalBytes = 0;
+      for (let ex = 1; ex <= 50; ex++) {
+        const docId = `doc-prod-${String(ex).padStart(2, '0')}`;
+        const startBates = (ex - 1) * 20 + 1;
+        const endBates = ex * 20;
+        const batesRange = `MED-${String(startBates).padStart(4, '0')}–MED-${String(endBates).padStart(4, '0')}`;
+        const pages = [];
+        for (let p = 1; p <= 20; p++) {
+          const batesNum = startBates + p - 1;
+          const batesLabel = `MED-${String(batesNum).padStart(4, '0')}`;
+          const needle = needleTargets.get(`${ex}-${p}`);
+          const text = needle
+            ? `CHART RECORD ${batesLabel}\n${needle}\n${basePageFiller}`
+            : `CHART RECORD ${batesLabel}\n${basePageFiller}`;
+          totalBytes += Buffer.byteLength(text, 'utf8');
+          pages.push({
+            id: `${docId}-p${p}`,
+            documentId: docId,
+            pageNumber: p,
+            batesLabel,
+            paragraphStart: 1,
+            paragraphEnd: 3,
+            text,
+          });
+        }
+        db.insertDocument(
+          {
+            id: docId,
+            matterId,
+            title: `Medical Production Volume ${String(ex).padStart(2, '0')}`,
+            fileName: `Medical_Production_Vol_${String(ex).padStart(2, '0')}.pdf`,
+            relativePath: `Medical Records/Vol_${String(ex).padStart(2, '0')}.pdf`,
+            exhibitGroup: 'Medical Records',
+            category: 'EXHIBIT',
+            batesRange,
+            pageCount: 20,
+            summary: `Medical production volume ${ex} (${batesRange}).`,
+            content: pages.map((p) => p.text).join('\n\n'),
+            pages,
+            createdAt: now,
+            updatedAt: now,
+          },
+          false
+        );
+      }
+
+      // Confirm corpus truly exceeds 5 MB and 1,000 pages
+      expect(totalBytes).toBeGreaterThan(5 * 1024 * 1024);
+      const allChunks = db.listDocumentChunksForMatter(matterId);
+      expect(allChunks.length).toBeGreaterThanOrEqual(1000);
+
+      // 1. Standard ranked search strictly honors a tight 8,000-token budget
+      const executor = new LegalToolExecutor(db);
+      const budgeted = await executor.executeTool(
+        matterId,
+        'search_matter_corpus',
+        { query: 'ankle injury surgical fixation', tokenBudget: 8000 },
+        'test-model'
+      );
+      expect(budgeted.status).toBe('completed');
+      expect(estimateTokens(budgeted.rawOutput)).toBeLessThanOrEqual(8200);
+      expect(budgeted.rawOutput).toContain('ankle injury');
+      expect(budgeted.rawOutput).toContain('MED-0267'); // Vol 14, Page 7 (surgical fixation)
+
+      // 2. Exhaustive Search Matter Record finds ALL 5 needles across all 50 volumes with ZERO missed hits
+      const exhaustive = searchMatterRecordExhaustive({
+        query: 'Find every occurrence of "ankle injury"',
+        chunks: allChunks,
+        docs: db.listDocuments(matterId),
+        tokenBudget: 8000,
+      });
+      const matchedBates = new Set(exhaustive.allHits.map((h) => h.chunk.batesLabel));
+      expect(matchedBates.has('MED-0012')).toBe(true); // Vol 1, p. 12
+      expect(matchedBates.has('MED-0267')).toBe(true); // Vol 14, p. 7
+      expect(matchedBates.has('MED-0539')).toBe(true); // Vol 27, p. 19
+      expect(matchedBates.has('MED-0803')).toBe(true); // Vol 41, p. 3
+      expect(matchedBates.has('MED-1000')).toBe(true); // Vol 50, p. 20
+      expect(exhaustive.totalMatchingDocuments).toBe(5);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

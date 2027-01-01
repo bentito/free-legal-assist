@@ -1244,10 +1244,12 @@ export const App: React.FC = () => {
   const [rosterScanNotice, setRosterScanNotice] = useState<string | null>(null);
 
   // Pre-Dispatch Confidentiality Review Gate modal state
+  const [searchMatterRecordMode, setSearchMatterRecordMode] = useState(false);
   const [pendingPreDispatch, setPendingPreDispatch] = useState<{
     payload: PreDispatchReviewPayload;
     extraEntities: MatterConfidentialEntity[];
     overridePracticeArea?: PracticeAreaId;
+    searchMatterRecord?: boolean;
   } | null>(null);
   const [isPreparingPreDispatch, setIsPreparingPreDispatch] = useState(false);
   const [preDispatchNewTerm, setPreDispatchNewTerm] = useState('');
@@ -1520,8 +1522,13 @@ export const App: React.FC = () => {
     const unsubscribeFolderSync = ipcBridge.onMatterFolderSynced((evt) => {
       setState(evt.state);
       if (evt.result.syncedCount > 0) {
+        const added = evt.result.newDocuments.length;
+        const updated = evt.result.updatedCount ?? 0;
+        const parts: string[] = [];
+        if (added > 0) parts.push(`${added} new`);
+        if (updated > 0) parts.push(`${updated} updated`);
         setFolderSyncNotice(
-          `Auto-indexed ${evt.result.syncedCount} new discovery file(s) from matter folder`
+          `Auto-indexed ${parts.join(' and ') || evt.result.syncedCount} discovery file(s) from matter folder`
         );
         setTimeout(() => setFolderSyncNotice(null), 5000);
       }
@@ -1744,15 +1751,20 @@ export const App: React.FC = () => {
       issueId?: string;
       overridePracticeAreaId?: PracticeAreaId;
       extraConfidentialEntities?: MatterConfidentialEntity[];
+      searchMatterRecord?: boolean;
     }
   ) => {
     const targetMatterId = options?.matterId || activeMatter?.id;
     if (!targetMatterId) return;
+    const effectiveSearchRecord =
+      options?.searchMatterRecord ?? searchMatterRecordMode;
     setIsRunningTurn(true);
     setLiveProgress({
       matterId: targetMatterId,
       phase: 'assembling_prompt',
-      statusText: `Working with ${formatAgentLabel(currentProviderConfig)} (${turnModel})...`,
+      statusText: effectiveSearchRecord
+        ? `Searching entire Matter Record with ${formatAgentLabel(currentProviderConfig)} (${turnModel})...`
+        : `Working with ${formatAgentLabel(currentProviderConfig)} (${turnModel})...`,
     });
 
     try {
@@ -1760,6 +1772,7 @@ export const App: React.FC = () => {
         matterId: targetMatterId,
         issueId: options?.issueId !== undefined ? options.issueId : state.activeIssueId || undefined,
         userPrompt: text,
+        searchMatterRecord: effectiveSearchRecord,
         overrideReviewMode: turnReviewMode,
         overridePracticeAreaId: options?.overridePracticeAreaId || turnPracticeArea,
         overridePrimaryProvider: turnProvider,
@@ -1788,6 +1801,7 @@ export const App: React.FC = () => {
           matterId: activeMatter.id,
           issueId: state.activeIssueId || undefined,
           userPrompt: text,
+          searchMatterRecord: searchMatterRecordMode,
           overrideReviewMode: turnReviewMode,
           overridePracticeAreaId: turnPracticeArea,
           overridePrimaryProvider: turnProvider,
@@ -1799,6 +1813,7 @@ export const App: React.FC = () => {
           setPendingPreDispatch({
             payload: preview,
             extraEntities: [],
+            searchMatterRecord: searchMatterRecordMode,
           });
           return;
         }
@@ -1811,7 +1826,13 @@ export const App: React.FC = () => {
     }
 
     setPromptInput('');
-    await executePromptTurn(text);
+    await executePromptTurn(text, { searchMatterRecord: searchMatterRecordMode });
+  };
+
+  const handleExtractScannedPdf = async (docId: string) => {
+    const res = await ipcBridge.extractScannedPdf(docId);
+    setState(res.state);
+    return res.extraction;
   };
 
   const handleSyncMatterFolder = async () => {
@@ -1833,9 +1854,14 @@ export const App: React.FC = () => {
         return;
       }
       setState(res.state);
+      const added = res.result.newDocuments.length;
+      const updated = res.result.updatedCount ?? 0;
+      const parts: string[] = [];
+      if (added > 0) parts.push(`${added} new`);
+      if (updated > 0) parts.push(`${updated} updated`);
       setFolderSyncNotice(
         res.result.syncedCount > 0
-          ? `Indexed ${res.result.syncedCount} new discovery file(s) from matter folder`
+          ? `Indexed ${parts.join(' and ') || res.result.syncedCount} discovery file(s) from matter folder`
           : `Matter folder is up to date`
       );
       setTimeout(() => setFolderSyncNotice(null), 4000);
@@ -3753,9 +3779,11 @@ export const App: React.FC = () => {
                 style={{ height: `${composerHeight}px` }}
                 placeholder={
                   activeMatter
-                    ? `Draft a motion, audit discovery exhibits, or check citations with ${formatAgentLabel(
-                        currentProviderConfig
-                      )}...`
+                    ? searchMatterRecordMode
+                      ? 'Search Matter Record: enter a phrase, fact, or topic to find every occurrence across all indexed pages...'
+                      : `Draft a motion, audit discovery exhibits, or check citations with ${formatAgentLabel(
+                          currentProviderConfig
+                        )}...`
                     : 'Select or create a matter to begin...'
                 }
                 className="w-full bg-transparent text-[13.5px] text-zinc-100 placeholder-zinc-500 focus:outline-none resize-y min-h-[56px] max-h-[60vh] leading-relaxed disabled:opacity-50"
@@ -3798,6 +3826,9 @@ export const App: React.FC = () => {
                             content: parsed.content,
                             pageCount: parsed.pageCount,
                             pages: parsed.pages,
+                            extractionStatus: parsed.extractionStatus,
+                            sourceFilePath: parsed.sourceFilePath,
+                            rawPdfBase64: parsed.rawPdfBase64,
                           });
                           setState(updated);
                           setIsRightPaneVisible(true);
@@ -3838,6 +3869,22 @@ export const App: React.FC = () => {
                       </option>
                     ))}
                   </select>
+
+                  <button
+                    id="tour-search-record-btn"
+                    type="button"
+                    disabled={!activeMatter || isRunningTurn}
+                    onClick={() => setSearchMatterRecordMode((prev) => !prev)}
+                    title="Search Matter Record: exhaustively scan every page and exhibit for all matching occurrences"
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] transition cursor-pointer shrink-0 disabled:opacity-40 ${
+                      searchMatterRecordMode
+                        ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35 font-medium'
+                        : 'text-zinc-500 hover:text-zinc-300 hover:bg-white/[0.05] border border-transparent'
+                    }`}
+                  >
+                    <FileSearch className="w-3 h-3 shrink-0" />
+                    <span className="hidden sm:inline">Search Matter Record</span>
+                  </button>
                 </div>
 
                 {/* Right Controls: Agent, Model, Review Mode & Circular Send Button */}
@@ -3987,6 +4034,7 @@ export const App: React.FC = () => {
               const updated = await ipcBridge.createDocument(payload);
               setState(updated);
             }}
+            onExtractScannedPdf={handleExtractScannedPdf}
             onUpdateDocument={async (payload) => {
               const updated = await ipcBridge.updateDocument(payload);
               setState(updated);
@@ -5407,6 +5455,7 @@ export const App: React.FC = () => {
                     issueId: chosen.payload.issueId,
                     overridePracticeAreaId: chosen.overridePracticeArea,
                     extraConfidentialEntities: chosen.extraEntities,
+                    searchMatterRecord: chosen.searchMatterRecord,
                   });
                 }}
                 className="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs transition"

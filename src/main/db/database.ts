@@ -13,6 +13,8 @@ import {
   ClaudeIdleCompactionMode,
   CustomLegalMcpServer,
   DocumentCategory,
+  DocumentChunkRecord,
+  DocumentExtractionStatus,
   DocumentPageAnchor,
   DocumentVersion,
   LegalMessage,
@@ -35,6 +37,11 @@ import {
   ToolCallRecord,
   UpdateMatterPayload,
 } from '../../shared/types';
+import {
+  chunkDocumentPages,
+  clampCorpusTokenBudget,
+  DEFAULT_CORPUS_TOKEN_BUDGET,
+} from '../tools/CorpusSearchIndex';
 import { CliAgentDriverManager } from '../agent/providers/CliAgentDriverManager';
 import {
   deriveDocumentPagesFromContent,
@@ -260,6 +267,12 @@ export class LegalDatabase {
         matter_id TEXT NOT NULL,
         title TEXT NOT NULL,
         file_name TEXT NOT NULL,
+        relative_path TEXT,
+        exhibit_group TEXT,
+        source_file_path TEXT,
+        file_mtime_ms INTEGER,
+        content_sha256 TEXT,
+        extraction_status TEXT,
         category TEXT NOT NULL,
         bates_range TEXT NOT NULL,
         page_count INTEGER NOT NULL,
@@ -282,6 +295,24 @@ export class LegalDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_document_pages_doc_page
         ON document_pages (document_id, page_number);
+
+      CREATE TABLE IF NOT EXISTS document_chunks (
+        id TEXT PRIMARY KEY,
+        document_id TEXT NOT NULL,
+        matter_id TEXT NOT NULL,
+        page_number INTEGER NOT NULL,
+        chunk_index INTEGER NOT NULL DEFAULT 0,
+        bates_label TEXT,
+        section_title TEXT,
+        paragraph_start INTEGER NOT NULL DEFAULT 1,
+        paragraph_end INTEGER,
+        text TEXT NOT NULL,
+        token_count INTEGER NOT NULL DEFAULT 1,
+        term_freq_json TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_document_chunks_matter_doc
+        ON document_chunks (matter_id, document_id, page_number, chunk_index);
 
       CREATE TABLE IF NOT EXISTS document_versions (
         id TEXT PRIMARY KEY,
@@ -513,6 +544,29 @@ export class LegalDatabase {
           this.db.run('ALTER TABLE matter_issues ADD COLUMN settled_at TEXT;');
         }
       }
+
+      const docsInfo = this.db.exec('PRAGMA table_info(documents)');
+      const docsCols = docsInfo[0]?.values?.map((row) => String(row[1])) || [];
+      if (docsCols.length > 0) {
+        if (!docsCols.includes('relative_path')) {
+          this.db.run('ALTER TABLE documents ADD COLUMN relative_path TEXT;');
+        }
+        if (!docsCols.includes('exhibit_group')) {
+          this.db.run('ALTER TABLE documents ADD COLUMN exhibit_group TEXT;');
+        }
+        if (!docsCols.includes('source_file_path')) {
+          this.db.run('ALTER TABLE documents ADD COLUMN source_file_path TEXT;');
+        }
+        if (!docsCols.includes('file_mtime_ms')) {
+          this.db.run('ALTER TABLE documents ADD COLUMN file_mtime_ms INTEGER;');
+        }
+        if (!docsCols.includes('content_sha256')) {
+          this.db.run('ALTER TABLE documents ADD COLUMN content_sha256 TEXT;');
+        }
+        if (!docsCols.includes('extraction_status')) {
+          this.db.run('ALTER TABLE documents ADD COLUMN extraction_status TEXT;');
+        }
+      }
     } catch (err) {
       console.error('Failed migrating messages table schema:', err);
     }
@@ -563,8 +617,56 @@ export class LegalDatabase {
       this.setKeyValue('adversarial_config', DEFAULT_ADVERSARIAL_CONFIG, false);
     }
 
-    // Backward-compatible migration: backfill document_pages for any existing documents without page anchors
+    // Backward-compatible migration: backfill document_pages & document_chunks for existing documents
     this.backfillMissingDocumentPages();
+    this.backfillMissingDocumentChunks();
+  }
+
+  private backfillMissingDocumentChunks(): void {
+    try {
+      const stmt = this.db.prepare(`
+        SELECT d.id, d.matter_id, d.bates_range, d.page_count, d.content, d.extraction_status
+        FROM documents d
+        WHERE NOT EXISTS (
+          SELECT 1 FROM document_chunks c WHERE c.document_id = d.id
+        )
+      `);
+      const missing: Array<{
+        id: string;
+        matterId: string;
+        batesRange: string;
+        pageCount: number;
+        content: string;
+        extractionStatus?: string;
+      }> = [];
+      while (stmt.step()) {
+        const r = stmt.getAsObject() as Record<string, unknown>;
+        missing.push({
+          id: String(r.id),
+          matterId: String(r.matter_id),
+          batesRange: String(r.bates_range || ''),
+          pageCount: Number(r.page_count || 1),
+          content: String(r.content || ''),
+          extractionStatus: r.extraction_status ? String(r.extraction_status) : undefined,
+        });
+      }
+      stmt.free();
+
+      for (const item of missing) {
+        if (item.extractionStatus === 'scanned_no_text') continue;
+        const pages = this.listDocumentPages(item.id);
+        const effectivePages =
+          pages.length > 0
+            ? pages
+            : deriveDocumentPagesFromContent(item.content, {
+                batesRange: item.batesRange,
+                pageCount: item.pageCount,
+              });
+        this.replaceDocumentChunks(item.id, item.matterId, effectivePages, false);
+      }
+    } catch (err) {
+      console.error('Failed backfilling document_chunks table:', err);
+    }
   }
 
   private backfillMissingDocumentPages(): void {
@@ -891,6 +993,10 @@ export class LegalDatabase {
     this.db.run('DELETE FROM matter_issues WHERE matter_id = ?', [matterId]);
     this.db.run('DELETE FROM document_versions WHERE matter_id = ?', [matterId]);
     this.db.run(
+      'DELETE FROM document_chunks WHERE matter_id = ? OR document_id IN (SELECT id FROM documents WHERE matter_id = ?)',
+      [matterId, matterId]
+    );
+    this.db.run(
       'DELETE FROM document_pages WHERE document_id IN (SELECT id FROM documents WHERE matter_id = ?)',
       [matterId]
     );
@@ -1102,6 +1208,189 @@ export class LegalDatabase {
     return saved;
   }
 
+  replaceDocumentChunks(
+    documentId: string,
+    matterId: string,
+    pages: Array<ParsedDocumentPage | DocumentPageAnchor>,
+    flush = true
+  ): DocumentChunkRecord[] {
+    this.db.run('DELETE FROM document_chunks WHERE document_id = ?', [documentId]);
+    const chunks = chunkDocumentPages({
+      documentId,
+      matterId,
+      pages,
+    });
+
+    for (const chunk of chunks) {
+      this.db.run(
+        `INSERT OR REPLACE INTO document_chunks (
+          id, document_id, matter_id, page_number, chunk_index,
+          bates_label, section_title, paragraph_start, paragraph_end,
+          text, token_count, term_freq_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          chunk.id,
+          chunk.documentId,
+          chunk.matterId,
+          chunk.pageNumber,
+          chunk.chunkIndex,
+          chunk.batesLabel ?? null,
+          chunk.sectionTitle ?? null,
+          chunk.paragraphStart,
+          chunk.paragraphEnd ?? null,
+          chunk.text,
+          chunk.tokenCount,
+          JSON.stringify(chunk.termFreq),
+        ]
+      );
+    }
+
+    if (flush) this.persist();
+    return chunks;
+  }
+
+  listDocumentChunksForMatter(matterId: string): DocumentChunkRecord[] {
+    const stmt = this.db.prepare(
+      `SELECT * FROM document_chunks WHERE matter_id = ? ORDER BY document_id ASC, page_number ASC, chunk_index ASC`
+    );
+    stmt.bind([matterId]);
+    const chunks: DocumentChunkRecord[] = [];
+    while (stmt.step()) {
+      const r = stmt.getAsObject() as Record<string, unknown>;
+      let termFreq: Record<string, number> = {};
+      if (r.term_freq_json) {
+        try {
+          termFreq = JSON.parse(String(r.term_freq_json)) as Record<string, number>;
+        } catch {
+          termFreq = {};
+        }
+      }
+      chunks.push({
+        id: String(r.id),
+        documentId: String(r.document_id),
+        matterId: String(r.matter_id),
+        pageNumber: Number(r.page_number),
+        chunkIndex: Number(r.chunk_index ?? 0),
+        batesLabel: r.bates_label ? String(r.bates_label) : undefined,
+        sectionTitle: r.section_title ? String(r.section_title) : undefined,
+        paragraphStart: Number(r.paragraph_start ?? 1),
+        paragraphEnd:
+          r.paragraph_end !== null && r.paragraph_end !== undefined
+            ? Number(r.paragraph_end)
+            : undefined,
+        text: String(r.text ?? ''),
+        tokenCount: Number(r.token_count ?? 1),
+        termFreq,
+      });
+    }
+    stmt.free();
+    return chunks;
+  }
+
+  listDocumentChunksForDocument(documentId: string): DocumentChunkRecord[] {
+    const stmt = this.db.prepare(
+      `SELECT * FROM document_chunks WHERE document_id = ? ORDER BY page_number ASC, chunk_index ASC`
+    );
+    stmt.bind([documentId]);
+    const chunks: DocumentChunkRecord[] = [];
+    while (stmt.step()) {
+      const r = stmt.getAsObject() as Record<string, unknown>;
+      let termFreq: Record<string, number> = {};
+      if (r.term_freq_json) {
+        try {
+          termFreq = JSON.parse(String(r.term_freq_json)) as Record<string, number>;
+        } catch {
+          termFreq = {};
+        }
+      }
+      chunks.push({
+        id: String(r.id),
+        documentId: String(r.document_id),
+        matterId: String(r.matter_id),
+        pageNumber: Number(r.page_number),
+        chunkIndex: Number(r.chunk_index ?? 0),
+        batesLabel: r.bates_label ? String(r.bates_label) : undefined,
+        sectionTitle: r.section_title ? String(r.section_title) : undefined,
+        paragraphStart: Number(r.paragraph_start ?? 1),
+        paragraphEnd:
+          r.paragraph_end !== null && r.paragraph_end !== undefined
+            ? Number(r.paragraph_end)
+            : undefined,
+        text: String(r.text ?? ''),
+        tokenCount: Number(r.token_count ?? 1),
+        termFreq,
+      });
+    }
+    stmt.free();
+    return chunks;
+  }
+
+  saveDocumentBlob(docId: string, ext: string, buffer: Buffer): string {
+    const safeExt = ext.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'pdf';
+    const blobsDir = path.join(this.storageDir, 'document_blobs');
+    if (!fs.existsSync(blobsDir)) {
+      fs.mkdirSync(blobsDir, { recursive: true });
+    }
+    const safeId = docId.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const blobPath = path.join(blobsDir, `${safeId}.${safeExt}`);
+    fs.writeFileSync(blobPath, buffer);
+    return blobPath;
+  }
+
+  getDocument(docId: string): MatterDocument | null {
+    const stmt = this.db.prepare('SELECT * FROM documents WHERE id = ?');
+    stmt.bind([docId]);
+    if (!stmt.step()) {
+      stmt.free();
+      return null;
+    }
+    const r = stmt.getAsObject() as Record<string, unknown>;
+    stmt.free();
+    const id = String(r.id);
+    const content = String(r.content);
+    const batesRange = String(r.bates_range);
+    const pageCount = Number(r.page_count);
+    const existingPages = this.listDocumentPages(id);
+    const pages =
+      existingPages.length > 0
+        ? existingPages
+        : deriveDocumentPagesFromContent(content, { batesRange, pageCount }).map((p) => ({
+            id: `${id}-p${p.pageNumber}`,
+            documentId: id,
+            pageNumber: p.pageNumber,
+            batesLabel: p.batesLabel,
+            sectionTitle: p.sectionTitle,
+            paragraphStart: p.paragraphStart,
+            paragraphEnd: p.paragraphEnd,
+            text: p.text,
+          }));
+    return {
+      id,
+      matterId: String(r.matter_id),
+      title: String(r.title),
+      fileName: String(r.file_name),
+      relativePath: r.relative_path ? String(r.relative_path) : undefined,
+      exhibitGroup: r.exhibit_group ? String(r.exhibit_group) : undefined,
+      sourceFilePath: r.source_file_path ? String(r.source_file_path) : undefined,
+      fileMtimeMs:
+        r.file_mtime_ms !== null && r.file_mtime_ms !== undefined
+          ? Number(r.file_mtime_ms)
+          : undefined,
+      contentSha256: r.content_sha256 ? String(r.content_sha256) : undefined,
+      extractionStatus: r.extraction_status
+        ? (String(r.extraction_status) as DocumentExtractionStatus)
+        : undefined,
+      category: r.category as MatterDocument['category'],
+      batesRange,
+      pageCount,
+      summary: String(r.summary),
+      content,
+      pages,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
   listDocuments(matterId: string): MatterDocument[] {
     const pagesByDocId = this.listDocumentPagesForMatter(matterId);
     const stmt = this.db.prepare(
@@ -1134,6 +1423,17 @@ export class LegalDatabase {
         matterId: String(r.matter_id),
         title: String(r.title),
         fileName: String(r.file_name),
+        relativePath: r.relative_path ? String(r.relative_path) : undefined,
+        exhibitGroup: r.exhibit_group ? String(r.exhibit_group) : undefined,
+        sourceFilePath: r.source_file_path ? String(r.source_file_path) : undefined,
+        fileMtimeMs:
+          r.file_mtime_ms !== null && r.file_mtime_ms !== undefined
+            ? Number(r.file_mtime_ms)
+            : undefined,
+        contentSha256: r.content_sha256 ? String(r.content_sha256) : undefined,
+        extractionStatus: r.extraction_status
+          ? (String(r.extraction_status) as DocumentExtractionStatus)
+          : undefined,
         category: r.category as MatterDocument['category'],
         batesRange,
         pageCount,
@@ -1162,14 +1462,31 @@ export class LegalDatabase {
       pagesToStore.length
     );
 
+    const inferredExtractionStatus: DocumentExtractionStatus =
+      doc.extractionStatus ??
+      (doc.content.includes(
+        '[Note: This PDF appears to be a scanned image without an embedded text layer.]'
+      )
+        ? 'scanned_no_text'
+        : 'indexed');
+
     this.db.run(
-      `INSERT OR REPLACE INTO documents (id, matter_id, title, file_name, category, bates_range, page_count, summary, content, created_at, updated_at)` +
-        ` VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO documents (
+        id, matter_id, title, file_name, relative_path, exhibit_group,
+        source_file_path, file_mtime_ms, content_sha256, extraction_status,
+        category, bates_range, page_count, summary, content, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         doc.id,
         doc.matterId,
         doc.title,
         doc.fileName,
+        doc.relativePath ?? null,
+        doc.exhibitGroup ?? null,
+        doc.sourceFilePath ?? null,
+        doc.fileMtimeMs ?? null,
+        doc.contentSha256 ?? null,
+        inferredExtractionStatus,
         doc.category,
         doc.batesRange,
         effectivePageCount,
@@ -1185,9 +1502,15 @@ export class LegalDatabase {
       doc.batesRange,
       false
     );
+    if (inferredExtractionStatus === 'scanned_no_text') {
+      this.db.run('DELETE FROM document_chunks WHERE document_id = ?', [doc.id]);
+    } else {
+      this.replaceDocumentChunks(doc.id, doc.matterId, savedPages, false);
+    }
     if (flush) this.persist();
     return {
       ...doc,
+      extractionStatus: inferredExtractionStatus,
       pageCount: effectivePageCount,
       pages: savedPages,
     };
@@ -1201,7 +1524,14 @@ export class LegalDatabase {
       category?: DocumentCategory;
       batesRange?: string;
       summary?: string;
+      pageCount?: number;
       pages?: ParsedDocumentPage[];
+      relativePath?: string;
+      exhibitGroup?: string;
+      sourceFilePath?: string;
+      fileMtimeMs?: number;
+      contentSha256?: string;
+      extractionStatus?: DocumentExtractionStatus;
     },
     flush = true
   ): MatterDocument | null {
@@ -1262,10 +1592,47 @@ export class LegalDatabase {
       matterId: String(r.matter_id),
       title: payload.title !== undefined ? payload.title.trim() : String(r.title),
       fileName: String(r.file_name),
+      relativePath:
+        payload.relativePath !== undefined
+          ? payload.relativePath
+          : r.relative_path
+          ? String(r.relative_path)
+          : undefined,
+      exhibitGroup:
+        payload.exhibitGroup !== undefined
+          ? payload.exhibitGroup
+          : r.exhibit_group
+          ? String(r.exhibit_group)
+          : undefined,
+      sourceFilePath:
+        payload.sourceFilePath !== undefined
+          ? payload.sourceFilePath
+          : r.source_file_path
+          ? String(r.source_file_path)
+          : undefined,
+      fileMtimeMs:
+        payload.fileMtimeMs !== undefined
+          ? payload.fileMtimeMs
+          : r.file_mtime_ms !== null && r.file_mtime_ms !== undefined
+          ? Number(r.file_mtime_ms)
+          : undefined,
+      contentSha256:
+        payload.contentSha256 !== undefined
+          ? payload.contentSha256
+          : r.content_sha256
+          ? String(r.content_sha256)
+          : undefined,
+      extractionStatus:
+        payload.extractionStatus !== undefined
+          ? payload.extractionStatus
+          : r.extraction_status
+          ? (String(r.extraction_status) as DocumentExtractionStatus)
+          : undefined,
       category: (payload.category || r.category) as DocumentCategory,
       batesRange: newBatesRange,
       pageCount: Math.max(
         1,
+        payload.pageCount || 1,
         derivedPages.length,
         payload.content === undefined ? Number(r.page_count || 1) : 1
       ),
@@ -2903,6 +3270,7 @@ export class LegalDatabase {
       policyMode: 'smart_routing',
       debugModeEnabled: false,
       preDispatchReviewEnabled: false,
+      corpusTokenBudget: DEFAULT_CORPUS_TOKEN_BUDGET,
     };
     const rawStored = this.getKeyValue<
       Omit<PrivacyRoutingSettings, 'policyMode'> & {
@@ -2929,6 +3297,7 @@ export class LegalDatabase {
       policyMode: normalizedPolicyMode,
       debugModeEnabled: Boolean(rawStored.debugModeEnabled),
       preDispatchReviewEnabled: Boolean(rawStored.preDispatchReviewEnabled),
+      corpusTokenBudget: clampCorpusTokenBudget(rawStored.corpusTokenBudget),
       ...(migratedProv ? { economyModelProvider: migratedProv } : {}),
       ...(migratedModel ? { economyModel: migratedModel } : {}),
     };
@@ -2961,6 +3330,9 @@ export class LegalDatabase {
         : {}),
       ...(updated.preDispatchReviewEnabled !== undefined
         ? { preDispatchReviewEnabled: updated.preDispatchReviewEnabled }
+        : {}),
+      ...(updated.corpusTokenBudget !== undefined
+        ? { corpusTokenBudget: clampCorpusTokenBudget(updated.corpusTokenBudget) }
         : {}),
       policyMode: incomingPolicy,
       ...(updated.economyModelProvider !== undefined

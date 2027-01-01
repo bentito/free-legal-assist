@@ -217,7 +217,39 @@ export interface FolderSyncResult {
   resolvedPath: string;
   folderExists: boolean;
   syncedCount: number;
+  updatedCount?: number;
+  skippedCount?: number;
   newDocuments: MatterDocument[];
+  updatedDocuments?: MatterDocument[];
+}
+
+export type DocumentExtractionStatus =
+  | 'indexed'
+  | 'scanned_no_text'
+  | 'extracted';
+
+export interface DocumentChunkRecord {
+  id: string;
+  documentId: string;
+  matterId: string;
+  pageNumber: number;
+  chunkIndex: number;
+  batesLabel?: string;
+  sectionTitle?: string;
+  paragraphStart: number;
+  paragraphEnd?: number;
+  text: string;
+  tokenCount: number;
+  termFreq: Record<string, number>;
+}
+
+export interface ScannedPdfExtractionResult {
+  documentId: string;
+  success: boolean;
+  engine: 'macos_vision' | 'windows_ocr' | 'unavailable';
+  pagesExtracted: number;
+  charactersExtracted: number;
+  errorMessage?: string;
 }
 
 export type DocumentCategory =
@@ -280,6 +312,12 @@ export interface MatterDocument {
   matterId: string;
   title: string;
   fileName: string;
+  relativePath?: string;
+  exhibitGroup?: string;
+  sourceFilePath?: string;
+  fileMtimeMs?: number;
+  contentSha256?: string;
+  extractionStatus?: DocumentExtractionStatus;
   category: DocumentCategory;
   batesRange: string;
   pageCount: number;
@@ -668,6 +706,7 @@ export interface PrivacyRoutingSettings {
   preDispatchReviewEnabled: boolean;
   economyModelProvider?: LLMProviderId;
   economyModel?: string;
+  corpusTokenBudget?: number;
 }
 
 export interface PreDispatchReviewPayload {
@@ -735,6 +774,10 @@ export interface ParsedDocxPreview {
   pages?: ParsedDocumentPage[];
   trackedChanges?: DocxTrackedChange[];
   comments?: DocxComment[];
+  extractionStatus?: DocumentExtractionStatus;
+  needsTextExtraction?: boolean;
+  sourceFilePath?: string;
+  rawPdfBase64?: string;
   stats: {
     headingCount: number;
     numberedParagraphCount: number;
