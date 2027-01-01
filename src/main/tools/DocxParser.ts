@@ -881,10 +881,18 @@ export function parseDocxBuffer(
 
       const hasPageBreakBefore =
         /<w:pageBreakBefore\b(?![^>]*w:val="(?:0|false)")/i.test(pPrXml);
-      const hasInlinePageBreak =
-        /<w:br\b[^>]*w:type="page"[^>]*\/?>/i.test(pXml) ||
-        /<w:lastRenderedPageBreak\b[^>]*\/?>/i.test(pXml);
-      const hasSectionBreakAfter = /<w:sectPr\b/.test(pPrXml);
+      const inlinePageBreakRegex =
+        /<w:br\b[^>]*w:type="page"[^>]*\/?>|<w:lastRenderedPageBreak\b[^>]*\/?>/gi;
+      const hasInlinePageBreak = inlinePageBreakRegex.test(pXml);
+      inlinePageBreakRegex.lastIndex = 0;
+
+      // Continuous section breaks (<w:sectPr><w:type w:val="continuous"/></w:sectPr>) stay on the same page
+      const sectPrMatch = /<w:sectPr\b[^>]*>([\s\S]*?)<\/w:sectPr>|<w:sectPr\b[^>]*\/>/.exec(
+        pPrXml
+      );
+      const hasSectionBreakAfter =
+        sectPrMatch !== null &&
+        !/<w:type\b[^>]*w:val="continuous"/i.test(sectPrMatch[1] || '');
 
       if (hasPageBreakBefore) {
         startNewExplicitPage();
@@ -914,62 +922,65 @@ export function parseDocxBuffer(
         }
       }
 
-      // If an inline page break splits text inside a single paragraph, check whether break is before or after text
-      let breakBeforeText = false;
-      let breakAfterText = false;
-      if (hasInlinePageBreak) {
-        const firstBreakIdx = pXml.search(
-          /<w:br\b[^>]*w:type="page"[^>]*\/?>|<w:lastRenderedPageBreak\b[^>]*\/?>/i
-        );
-        const firstTextIdx = pXml.search(/<w:t(?:\s[^>]*)?>/);
-        if (firstTextIdx === -1 || firstBreakIdx < firstTextIdx) {
-          breakBeforeText = true;
+      const emitParagraphText = (rawText: string, isFirstChunk: boolean) => {
+        if (!rawText) return;
+        if (headingLevel && isFirstChunk) {
+          headingCount++;
+          const hashes = '#'.repeat(Math.min(6, Math.max(1, headingLevel)));
+          const cleanHeading = rawText
+            .replace(/\{\+([\s\S]*?)\+\}/g, '$1')
+            .replace(/\{~[\s\S]*?~\}/g, '')
+            .replace(/\[Comment #\d+\]/g, '')
+            .trim();
+          if (numId) {
+            numberedParagraphCount++;
+            const prefix = nextListMarker(numId, ilvl).trim();
+            pushBlockToCurrentPage(`${hashes} ${prefix} ${rawText}`, cleanHeading);
+          } else {
+            pushBlockToCurrentPage(`${hashes} ${rawText}`, cleanHeading);
+          }
+          if (!firstHeadingText) {
+            firstHeadingText = cleanHeading;
+          }
+        } else if (numId && isFirstChunk) {
+          numberedParagraphCount++;
+          const marker = nextListMarker(numId, ilvl);
+          pushBlockToCurrentPage(`${marker}${rawText}`);
         } else {
-          breakAfterText = true;
+          pushBlockToCurrentPage(rawText);
         }
-      }
+      };
 
-      if (breakBeforeText) {
-        startNewExplicitPage();
-      }
-
-      const rawText = extractInlineTextFromXml(pXml, inlineCtx).trim();
-
-      if (!rawText) {
+      if (hasInlinePageBreak) {
+        // Split paragraph XML at every inline page break (<w:br w:type="page"/> or <w:lastRenderedPageBreak/>)
+        // so mid-paragraph page wraps accurately assign text before the break to Page N and after to Page N+1.
+        const xmlChunks = pXml.split(inlinePageBreakRegex);
+        let emittedFirstNonEmpty = false;
+        xmlChunks.forEach((chunkXml, chunkIdx) => {
+          if (chunkIdx > 0) {
+            startNewExplicitPage();
+          }
+          const chunkText = extractInlineTextFromXml(chunkXml, inlineCtx).trim();
+          if (chunkText) {
+            emitParagraphText(chunkText, !emittedFirstNonEmpty);
+            emittedFirstNonEmpty = true;
+          }
+        });
         if (hasSectionBreakAfter) {
           startNewExplicitPage();
         }
-        continue;
-      }
-
-      if (headingLevel) {
-        headingCount++;
-        const hashes = '#'.repeat(Math.min(6, Math.max(1, headingLevel)));
-        const cleanHeading = rawText
-          .replace(/\{\+([\s\S]*?)\+\}/g, '$1')
-          .replace(/\{~[\s\S]*?~\}/g, '')
-          .replace(/\[Comment #\d+\]/g, '')
-          .trim();
-        if (numId) {
-          numberedParagraphCount++;
-          const prefix = nextListMarker(numId, ilvl).trim();
-          pushBlockToCurrentPage(`${hashes} ${prefix} ${rawText}`, cleanHeading);
-        } else {
-          pushBlockToCurrentPage(`${hashes} ${rawText}`, cleanHeading);
-        }
-        if (!firstHeadingText) {
-          firstHeadingText = cleanHeading;
-        }
-      } else if (numId) {
-        numberedParagraphCount++;
-        const marker = nextListMarker(numId, ilvl);
-        pushBlockToCurrentPage(`${marker}${rawText}`);
       } else {
-        pushBlockToCurrentPage(rawText);
-      }
-
-      if (breakAfterText || hasSectionBreakAfter) {
-        startNewExplicitPage();
+        const rawText = extractInlineTextFromXml(pXml, inlineCtx).trim();
+        if (!rawText) {
+          if (hasSectionBreakAfter) {
+            startNewExplicitPage();
+          }
+          continue;
+        }
+        emitParagraphText(rawText, true);
+        if (hasSectionBreakAfter) {
+          startNewExplicitPage();
+        }
       }
     }
   }
@@ -984,6 +995,16 @@ export function parseDocxBuffer(
     });
   }
 
+  // Attach appended audit sections to the last non-empty page bucket so a trailing break never spawns a phantom page
+  const getLastContentBucket = (): DocxPageBucket => {
+    for (let i = explicitPageBuckets.length - 1; i >= 0; i--) {
+      if (explicitPageBuckets[i].blocks.length > 0) {
+        return explicitPageBuckets[i];
+      }
+    }
+    return explicitPageBuckets[0];
+  };
+
   // Append Footnotes and Endnotes section if any exist
   const footnoteLines: string[] = [];
   for (const [id, noteText] of footnotesMap.entries()) {
@@ -997,7 +1018,7 @@ export function parseDocxBuffer(
   if (footnoteLines.length > 0) {
     const fnBlock = `### Footnotes\n\n${footnoteLines.join('\n')}`;
     blocks.push(fnBlock);
-    explicitPageBuckets[explicitPageBuckets.length - 1].blocks.push(fnBlock);
+    getLastContentBucket().blocks.push(fnBlock);
   }
 
   // Append Tracked Changes Audit section if any exist
@@ -1009,7 +1030,7 @@ export function parseDocxBuffer(
     });
     const tcBlock = `### Tracked Changes\n\n${changeLines.join('\n')}`;
     blocks.push(tcBlock);
-    explicitPageBuckets[explicitPageBuckets.length - 1].blocks.push(tcBlock);
+    getLastContentBucket().blocks.push(tcBlock);
   }
 
   // Append Comments section if any exist
@@ -1021,7 +1042,7 @@ export function parseDocxBuffer(
     });
     const cmtBlock = `### Margin Comments\n\n${commentLines.join('\n')}`;
     blocks.push(cmtBlock);
-    explicitPageBuckets[explicitPageBuckets.length - 1].blocks.push(cmtBlock);
+    getLastContentBucket().blocks.push(cmtBlock);
   }
 
   const content = blocks.join('\n\n').trim();
@@ -1355,6 +1376,7 @@ export function parseXlsxBuffer(
       .trim() || 'Imported Spreadsheet';
 
   const blocks: string[] = [`# ${baseName}`];
+  const populatedSheets: Array<{ name: string; block: string }> = [];
   let tableCount = 0;
   let totalRowsAcrossSheets = 0;
 
@@ -1444,7 +1466,9 @@ export function parseXlsxBuffer(
       const headerLine = `| ${normalized[0].join(' | ')} |`;
       const dividerLine = `| ${normalized[0].map(() => '---').join(' | ')} |`;
       const bodyLines = normalized.slice(1).map((r) => `| ${r.join(' | ')} |`);
-      blocks.push(`## Sheet: ${sheet.name}\n\n${[headerLine, dividerLine, ...bodyLines].join('\n')}`);
+      const sheetBlock = `## Sheet: ${sheet.name}\n\n${[headerLine, dividerLine, ...bodyLines].join('\n')}`;
+      blocks.push(sheetBlock);
+      populatedSheets.push({ name: sheet.name, block: sheetBlock });
     }
   }
 
@@ -1455,18 +1479,15 @@ export function parseXlsxBuffer(
     160
   );
 
-  const sheetBlocks = blocks.slice(1);
   const pages: ParsedDocumentPage[] =
-    sheetBlocks.length > 0
-      ? sheetBlocks.map((sheetBlock, idx) => ({
+    populatedSheets.length > 0
+      ? populatedSheets.map((item, idx) => ({
           pageNumber: idx + 1,
-          batesLabel: extractFirstBatesLabel(sheetBlock),
-          sectionTitle: sheets[idx]?.name
-            ? `Sheet: ${sheets[idx].name}`
-            : `Sheet ${idx + 1}`,
+          batesLabel: extractFirstBatesLabel(item.block),
+          sectionTitle: `Sheet: ${item.name}`,
           paragraphStart: idx + 1,
           paragraphEnd: idx + 1,
-          text: sheetBlock,
+          text: item.block,
         }))
       : deriveDocumentPagesFromContent(content);
 
@@ -1873,6 +1894,79 @@ interface PdfIndirectObject {
   key: string;
   body: string;
   bodyStartOffset: number;
+  fileOrderOffset: number;
+  fromObjectStream?: boolean;
+}
+
+interface DecodedPdfStreamResult {
+  dict: string;
+  data: string;
+  isObjectStream: boolean;
+  isNonContentStream: boolean;
+}
+
+/**
+ * Finds the top-level balanced `<< ... >>` PDF dictionary inside an object body
+ * (correctly handling nested `<< ... >>` dictionaries such as `/DecodeParms << ... >>`
+ * and parentheses inside literal strings).
+ */
+function findTopLevelPdfDictionary(
+  objBody: string
+): { dict: string; endIndex: number } | null {
+  const start = objBody.indexOf('<<');
+  if (start === -1) return null;
+
+  let depth = 0;
+  let inString = false;
+  let parenDepth = 0;
+  let i = start;
+
+  while (i < objBody.length) {
+    const ch = objBody[i];
+    if (inString) {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '(') {
+        parenDepth++;
+      } else if (ch === ')') {
+        parenDepth--;
+        if (parenDepth <= 0) inString = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '(') {
+      inString = true;
+      parenDepth = 1;
+      i++;
+      continue;
+    }
+
+    if (ch === '<' && objBody[i + 1] === '<') {
+      depth++;
+      i += 2;
+      continue;
+    }
+
+    if (ch === '>' && objBody[i + 1] === '>') {
+      depth--;
+      i += 2;
+      if (depth === 0) {
+        return {
+          dict: objBody.slice(start + 2, i - 2),
+          endIndex: i,
+        };
+      }
+      continue;
+    }
+
+    i++;
+  }
+
+  return null;
 }
 
 function decodePdfStreamFromBody(
@@ -1880,15 +1974,31 @@ function decodePdfStreamFromBody(
   rawLatin: string,
   objBody: string,
   bodyStartOffset: number
-): string | null {
-  const streamMatch = /<<([\s\S]*?)>>\s*stream\r?\n/.exec(objBody);
-  if (!streamMatch) return null;
-  const dict = streamMatch[1];
+): DecodedPdfStreamResult | null {
+  const dictInfo = findTopLevelPdfDictionary(objBody);
+  if (!dictInfo) return null;
+
+  const afterDict = objBody.slice(dictInfo.endIndex);
+  const streamKeywordMatch = /^\s*stream(?:\r\n|\n|\r)/.exec(afterDict);
+  if (!streamKeywordMatch) return null;
+
+  const dict = dictInfo.dict;
   if (/\/Subtype\s*\/Image\b/.test(dict) || /\/Length1\b/.test(dict)) {
     return null;
   }
 
-  const startOffset = bodyStartOffset + streamMatch.index + streamMatch[0].length;
+  const isObjectStream = /\/Type\s*\/ObjStm\b/.test(dict);
+  const isNonContentStream =
+    isObjectStream ||
+    /\/Type\s*\/XRef\b/.test(dict) ||
+    /\/Subtype\s*\/XML\b/.test(dict) ||
+    /\/Type\s*\/Metadata\b/.test(dict);
+
+  const startOffset =
+    bodyStartOffset +
+    dictInfo.endIndex +
+    streamKeywordMatch.index +
+    streamKeywordMatch[0].length;
   const endIdx = rawLatin.indexOf('endstream', startOffset);
   if (endIdx === -1) return null;
 
@@ -1896,24 +2006,120 @@ function decodePdfStreamFromBody(
   if (rawLatin[streamEnd - 1] === '\n') streamEnd--;
   if (rawLatin[streamEnd - 1] === '\r') streamEnd--;
 
-  const slice = buffer.subarray(startOffset, streamEnd);
-  const isFlate = /\/FlateDecode\b/.test(dict);
+  // Prefer direct /Length when valid and consistent with endstream
+  const directLenMatch = /\/Length\s+(\d+)\b(?!\s+\d+\s+R)/.exec(dict);
+  let slice = buffer.subarray(startOffset, streamEnd);
+  if (directLenMatch) {
+    const declaredLen = parseInt(directLenMatch[1], 10);
+    if (
+      Number.isFinite(declaredLen) &&
+      declaredLen > 0 &&
+      startOffset + declaredLen <= endIdx
+    ) {
+      slice = buffer.subarray(startOffset, startOffset + declaredLen);
+    }
+  }
 
-  if (isFlate) {
+  const hasFilter = /\/Filter\b/.test(dict);
+  const isFlate = /\/FlateDecode\b/.test(dict);
+  // Skip multi-stage filter pipelines that include non-Flate stages (e.g. DCTDecode/CCITTFaxDecode)
+  const filterArrayMatch = /\/Filter\s*\[([\s\S]*?)\]/.exec(dict);
+  const filterNames = filterArrayMatch
+    ? Array.from(filterArrayMatch[1].matchAll(/\/([A-Za-z0-9]+)/g)).map((m) => m[1])
+    : [];
+  const onlyFlateFilter =
+    isFlate &&
+    (filterNames.length === 0 ||
+      filterNames.every((name) => name === 'FlateDecode'));
+
+  if (onlyFlateFilter) {
     try {
-      return zlib.inflateSync(slice).toString('latin1');
+      return {
+        dict,
+        data: zlib.inflateSync(slice).toString('latin1'),
+        isObjectStream,
+        isNonContentStream,
+      };
     } catch {
       try {
-        return zlib.inflateRawSync(slice).toString('latin1');
+        return {
+          dict,
+          data: zlib.inflateRawSync(slice).toString('latin1'),
+          isObjectStream,
+          isNonContentStream,
+        };
       } catch {
         return null;
       }
     }
   }
-  if (!/\/Filter\b/.test(dict)) {
-    return slice.toString('latin1');
+  if (!hasFilter) {
+    return {
+      dict,
+      data: slice.toString('latin1'),
+      isObjectStream,
+      isNonContentStream,
+    };
   }
   return null;
+}
+
+/**
+ * Unpacks compressed indirect objects from a PDF 1.5+ Object Stream (`/Type /ObjStm`).
+ */
+function unpackPdfObjectStream(
+  dict: string,
+  streamData: string,
+  parentFileOffset: number
+): PdfIndirectObject[] {
+  const nMatch = /\/N\s+(\d+)\b/.exec(dict);
+  const firstMatch = /\/First\s+(\d+)\b/.exec(dict);
+  if (!nMatch || !firstMatch) return [];
+
+  const count = parseInt(nMatch[1], 10);
+  const firstOffset = parseInt(firstMatch[1], 10);
+  if (
+    !Number.isFinite(count) ||
+    count <= 0 ||
+    !Number.isFinite(firstOffset) ||
+    firstOffset < 0 ||
+    firstOffset >= streamData.length
+  ) {
+    return [];
+  }
+
+  const headerTokens = streamData
+    .slice(0, firstOffset)
+    .trim()
+    .split(/\s+/)
+    .map((tok) => parseInt(tok, 10))
+    .filter((num) => Number.isFinite(num));
+
+  const pairs: Array<{ objNum: number; relOffset: number }> = [];
+  for (let i = 0; i < count && i * 2 + 1 < headerTokens.length; i++) {
+    pairs.push({
+      objNum: headerTokens[i * 2],
+      relOffset: headerTokens[i * 2 + 1],
+    });
+  }
+
+  const unpacked: PdfIndirectObject[] = [];
+  for (let i = 0; i < pairs.length; i++) {
+    const start = firstOffset + pairs[i].relOffset;
+    const end =
+      i + 1 < pairs.length
+        ? firstOffset + pairs[i + 1].relOffset
+        : streamData.length;
+    if (start < 0 || start >= streamData.length || end <= start) continue;
+    unpacked.push({
+      key: `${pairs[i].objNum} 0`,
+      body: streamData.slice(start, Math.min(end, streamData.length)).trim(),
+      bodyStartOffset: -1,
+      fileOrderOffset: parentFileOffset,
+      fromObjectStream: true,
+    });
+  }
+  return unpacked;
 }
 
 function parsePdfIndirectObjects(rawLatin: string): {
@@ -1937,6 +2143,7 @@ function parsePdfIndirectObjects(rawLatin: string): {
       key: objKey,
       body: rawLatin.slice(bodyStart, endObjIdx),
       bodyStartOffset: bodyStart,
+      fileOrderOffset: bodyStart,
     };
     objectMap.set(objKey, obj);
     orderedObjects.push(obj);
@@ -1955,6 +2162,25 @@ function extractPdfRefList(fragment: string): string[] {
   return refs;
 }
 
+function resolvePdfKidsRefs(
+  pagesNodeBody: string,
+  objectMap: Map<string, PdfIndirectObject>
+): string[] {
+  const inlineKids = /\/Kids\s*\[([\s\S]*?)\]/.exec(pagesNodeBody);
+  if (inlineKids) {
+    return extractPdfRefList(inlineKids[1]);
+  }
+  const indirectKids = /\/Kids\s+(\d+)\s+(\d+)\s+R\b/.exec(pagesNodeBody);
+  if (indirectKids) {
+    const target = objectMap.get(`${indirectKids[1]} ${indirectKids[2]}`);
+    if (target) {
+      const arr = /\[([\s\S]*?)\]/.exec(target.body);
+      if (arr) return extractPdfRefList(arr[1]);
+    }
+  }
+  return [];
+}
+
 function collectOrderedPdfPageObjects(
   objectMap: Map<string, PdfIndirectObject>,
   orderedObjects: PdfIndirectObject[]
@@ -1964,9 +2190,22 @@ function collectOrderedPdfPageObjects(
   const isPagesNode = (obj: PdfIndirectObject) =>
     /\/Type\s*\/Pages\b/.test(obj.body);
 
-  // Locate root /Pages node via /Catalog -> /Pages, or a /Pages node without /Parent
+  // Deduplicate objects keeping latest revision (incremental PDF updates append newer versions at the end)
+  const latestUniqueOrdered: PdfIndirectObject[] = [];
+  const seenKeys = new Set<string>();
+  for (let i = orderedObjects.length - 1; i >= 0; i--) {
+    const key = orderedObjects[i].key;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const latest = objectMap.get(key) ?? orderedObjects[i];
+    latestUniqueOrdered.push(latest);
+  }
+  latestUniqueOrdered.reverse();
+
+  // Locate latest root /Pages node via latest /Catalog -> /Pages, or latest /Pages node without /Parent
   let rootPagesKey: string | null = null;
-  for (const obj of orderedObjects) {
+  for (let i = latestUniqueOrdered.length - 1; i >= 0; i--) {
+    const obj = latestUniqueOrdered[i];
     if (/\/Type\s*\/Catalog\b/.test(obj.body)) {
       const pMatch = /\/Pages\s+(\d+)\s+(\d+)\s+R\b/.exec(obj.body);
       if (pMatch) {
@@ -1976,10 +2215,13 @@ function collectOrderedPdfPageObjects(
     }
   }
   if (!rootPagesKey) {
-    const rootNode = orderedObjects.find(
-      (obj) => isPagesNode(obj) && !/\/Parent\s+\d+\s+\d+\s+R\b/.test(obj.body)
-    );
-    if (rootNode) rootPagesKey = rootNode.key;
+    for (let i = latestUniqueOrdered.length - 1; i >= 0; i--) {
+      const obj = latestUniqueOrdered[i];
+      if (isPagesNode(obj) && !/\/Parent\s+\d+\s+\d+\s+R\b/.test(obj.body)) {
+        rootPagesKey = obj.key;
+        break;
+      }
+    }
   }
 
   const visited = new Set<string>();
@@ -1995,11 +2237,8 @@ function collectOrderedPdfPageObjects(
       return;
     }
     if (isPagesNode(obj)) {
-      const kidsMatch = /\/Kids\s*\[([\s\S]*?)\]/.exec(obj.body);
-      if (kidsMatch) {
-        for (const kidRef of extractPdfRefList(kidsMatch[1])) {
-          traverse(kidRef);
-        }
+      for (const kidRef of resolvePdfKidsRefs(obj.body, objectMap)) {
+        traverse(kidRef);
       }
     }
   };
@@ -2008,9 +2247,9 @@ function collectOrderedPdfPageObjects(
     traverse(rootPagesKey);
   }
 
-  // Fallback: collect all /Type /Page objects in file order (e.g. minimal PDFs without a /Pages node)
+  // Fallback: collect deduplicated /Type /Page objects in file order (e.g. minimal PDFs without a /Pages node)
   if (collected.length === 0) {
-    for (const obj of orderedObjects) {
+    for (const obj of latestUniqueOrdered) {
       if (isPageObj(obj)) {
         collected.push(obj);
       }
@@ -2045,6 +2284,41 @@ function resolvePageContentStreamKeys(
   return [];
 }
 
+function resolvePageFormXObjectMap(
+  pageObj: PdfIndirectObject,
+  objectMap: Map<string, PdfIndirectObject>
+): Map<string, string> {
+  const map = new Map<string, string>();
+  let resourcesText = pageObj.body;
+  const resRefMatch = /\/Resources\s+(\d+)\s+(\d+)\s+R\b/.exec(pageObj.body);
+  if (resRefMatch) {
+    const resObj = objectMap.get(`${resRefMatch[1]} ${resRefMatch[2]}`);
+    if (resObj) resourcesText = resObj.body;
+  }
+
+  let xObjDictText = '';
+  const xObjRefMatch = /\/XObject\s+(\d+)\s+(\d+)\s+R\b/.exec(resourcesText);
+  if (xObjRefMatch) {
+    const xObj = objectMap.get(`${xObjRefMatch[1]} ${xObjRefMatch[2]}`);
+    if (xObj) xObjDictText = xObj.body;
+  } else {
+    const xObjInlineIdx = resourcesText.search(/\/XObject\s*<</);
+    if (xObjInlineIdx !== -1) {
+      const dictInfo = findTopLevelPdfDictionary(resourcesText.slice(xObjInlineIdx));
+      if (dictInfo) xObjDictText = dictInfo.dict;
+    }
+  }
+
+  if (xObjDictText) {
+    const entryRegex = /\/([A-Za-z0-9._+-]+)\s+(\d+)\s+(\d+)\s+R\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = entryRegex.exec(xObjDictText)) !== null) {
+      map.set(m[1], `${m[2]} ${m[3]}`);
+    }
+  }
+  return map;
+}
+
 export function parsePdfBuffer(
   buffer: Buffer,
   originalFileName = 'Document.pdf'
@@ -2056,37 +2330,72 @@ export function parsePdfBuffer(
 
   const rawLatin = buffer.toString('latin1');
 
-  // Count pages via /Type /Page (excluding /Type /Pages)
-  const pageMatches = rawLatin.match(/\/Type\s*\/Page\b(?!s)/g);
-  const detectedPageCount = pageMatches ? pageMatches.length : 0;
-
   // Parse PDF indirect objects so we can map streams cleanly to exact /Type /Page objects
   const { objectMap, orderedObjects } = parsePdfIndirectObjects(rawLatin);
 
-  // Decode streams indexed by object key as well as ordered list for CMap + fallback scanning
+  // Decode streams indexed by object key, unpack PDF 1.5+ /ObjStm streams, and collect content streams
   const decodedStreamByObjKey = new Map<string, string>();
-  const allDecodedStreams: string[] = [];
+  const decodedDictByObjKey = new Map<string, string>();
+  const allDecodedContentStreams: string[] = [];
+  const allCMapCandidateStreams: string[] = [];
 
-  for (const obj of orderedObjects) {
+  const initialObjects = [...orderedObjects];
+  for (const obj of initialObjects) {
+    if (obj.fromObjectStream) continue;
     const decoded = decodePdfStreamFromBody(
       buffer,
       rawLatin,
       obj.body,
       obj.bodyStartOffset
     );
-    if (decoded !== null) {
-      decodedStreamByObjKey.set(obj.key, decoded);
-      allDecodedStreams.push(decoded);
+    if (!decoded) continue;
+
+    if (decoded.isObjectStream) {
+      // Unpack compressed objects (including /Catalog, /Pages, /Page dictionaries)
+      // while respecting byte-offset order so later incremental updates override earlier ObjStm objects
+      const unpacked = unpackPdfObjectStream(
+        decoded.dict,
+        decoded.data,
+        obj.fileOrderOffset
+      );
+      for (const innerObj of unpacked) {
+        const existing = objectMap.get(innerObj.key);
+        if (!existing || innerObj.fileOrderOffset >= existing.fileOrderOffset) {
+          objectMap.set(innerObj.key, innerObj);
+        }
+        orderedObjects.push(innerObj);
+      }
+      continue;
+    }
+
+    decodedStreamByObjKey.set(obj.key, decoded.data);
+    decodedDictByObjKey.set(obj.key, decoded.dict);
+    if (!decoded.isNonContentStream) {
+      allCMapCandidateStreams.push(decoded.data);
+      if (!/\/Subtype\s*\/Form\b/.test(decoded.dict)) {
+        allDecodedContentStreams.push(decoded.data);
+      }
     }
   }
 
-  // Fallback raw stream scan if object parsing missed any streams (e.g. compressed object streams)
-  if (allDecodedStreams.length === 0) {
-    const streamRegex = /<<([\s\S]*?)>>\s*stream\r?\n/g;
+  // Fallback raw stream scan if object parsing missed any streams
+  if (allDecodedContentStreams.length === 0 && decodedStreamByObjKey.size === 0) {
+    const streamRegex = /stream(?:\r\n|\n|\r)/g;
     let sMatch: RegExpExecArray | null;
     while ((sMatch = streamRegex.exec(rawLatin)) !== null) {
-      const dict = sMatch[1];
-      if (/\/Subtype\s*\/Image\b/.test(dict) || /\/Length1\b/.test(dict)) {
+      const lookbackStart = Math.max(0, sMatch.index - 2048);
+      const preamble = rawLatin.slice(lookbackStart, sMatch.index);
+      const dictStart = preamble.lastIndexOf('<<');
+      if (dictStart === -1) continue;
+      const dictInfo = findTopLevelPdfDictionary(preamble.slice(dictStart));
+      if (!dictInfo) continue;
+      const dict = dictInfo.dict;
+      if (
+        /\/Subtype\s*\/Image\b/.test(dict) ||
+        /\/Length1\b/.test(dict) ||
+        /\/Type\s*\/(?:ObjStm|XRef|Metadata)\b/.test(dict) ||
+        /\/Subtype\s*\/XML\b/.test(dict)
+      ) {
         continue;
       }
       const startOffset = sMatch.index + sMatch[0].length;
@@ -2099,19 +2408,29 @@ export function parsePdfBuffer(
       const isFlate = /\/FlateDecode\b/.test(dict);
       if (isFlate) {
         try {
-          allDecodedStreams.push(zlib.inflateSync(slice).toString('latin1'));
+          const text = zlib.inflateSync(slice).toString('latin1');
+          allDecodedContentStreams.push(text);
+          allCMapCandidateStreams.push(text);
         } catch {
           try {
-            allDecodedStreams.push(zlib.inflateRawSync(slice).toString('latin1'));
+            const text = zlib.inflateRawSync(slice).toString('latin1');
+            allDecodedContentStreams.push(text);
+            allCMapCandidateStreams.push(text);
           } catch {
             // Ignore undecodable binary stream
           }
         }
       } else if (!/\/Filter\b/.test(dict)) {
-        allDecodedStreams.push(slice.toString('latin1'));
+        const text = slice.toString('latin1');
+        allDecodedContentStreams.push(text);
+        allCMapCandidateStreams.push(text);
       }
     }
   }
+
+  // Count pages across both raw PDF and unpacked /ObjStm objects
+  const rawPageMatches = rawLatin.match(/\/Type\s*\/Page\b(?!s)/g);
+  const detectedPageCount = rawPageMatches ? rawPageMatches.length : 0;
 
   // Build ToUnicode CMap from any CMap streams
   const cMap = new Map<string, string>();
@@ -2129,7 +2448,7 @@ export function parsePdfBuffer(
     return res;
   };
 
-  for (const st of allDecodedStreams) {
+  for (const st of allCMapCandidateStreams) {
     if (!st.includes('beginbfchar') && !st.includes('beginbfrange')) continue;
 
     const bfCharRegex = /beginbfchar([\s\S]*?)endbfchar/g;
@@ -2167,7 +2486,10 @@ export function parsePdfBuffer(
     }
   }
 
-  // Extract per-page text by mapping /Type /Page objects -> /Contents streams
+  // Keep orderedObjects in true file byte-offset order so later incremental updates win over earlier ObjStm entries
+  orderedObjects.sort((a, b) => a.fileOrderOffset - b.fileOrderOffset);
+
+  // Extract per-page text by mapping /Type /Page objects -> /Contents streams (+ invoked Form XObjects)
   const orderedPageObjects = collectOrderedPdfPageObjects(objectMap, orderedObjects);
   const perPageExtracted: ParsedDocumentPage[] = [];
   let runningParagraph = 1;
@@ -2176,6 +2498,7 @@ export function parsePdfBuffer(
   for (let pageIdx = 0; pageIdx < orderedPageObjects.length; pageIdx++) {
     const pageObj = orderedPageObjects[pageIdx];
     const contentKeys = resolvePageContentStreamKeys(pageObj, objectMap);
+    const formXObjMap = resolvePageFormXObjectMap(pageObj, objectMap);
     const streamTexts: string[] = [];
 
     for (const cKey of contentKeys) {
@@ -2185,6 +2508,26 @@ export function parsePdfBuffer(
       const text = extractTextFromPdfContentStream(st, cMap).trim();
       if (text) {
         streamTexts.push(text);
+      }
+
+      // Extract text from any Form XObjects invoked on this page (e.g. Bates-stamped overlays or Acrobat forms)
+      if (formXObjMap.size > 0) {
+        const doRegex = /\/([A-Za-z0-9._+-]+)\s+Do\b/g;
+        const visitedForms = new Set<string>();
+        let doMatch: RegExpExecArray | null;
+        while ((doMatch = doRegex.exec(st)) !== null) {
+          const formRef = formXObjMap.get(doMatch[1]);
+          if (!formRef || visitedForms.has(formRef)) continue;
+          visitedForms.add(formRef);
+          const formDict = decodedDictByObjKey.get(formRef) || '';
+          if (!/\/Subtype\s*\/Form\b/.test(formDict)) continue;
+          const formStream = decodedStreamByObjKey.get(formRef);
+          if (!formStream) continue;
+          const formText = extractTextFromPdfContentStream(formStream, cMap).trim();
+          if (formText) {
+            streamTexts.push(formText);
+          }
+        }
       }
     }
 
@@ -2231,7 +2574,7 @@ export function parsePdfBuffer(
   } else {
     // Fallback: extract text sequentially from all non-CMap content streams
     const extractedChunks: string[] = [];
-    for (const st of allDecodedStreams) {
+    for (const st of allDecodedContentStreams) {
       if (st.includes('beginbfchar') || st.includes('beginbfrange')) continue;
       const text = extractTextFromPdfContentStream(st, cMap).trim();
       if (text) {

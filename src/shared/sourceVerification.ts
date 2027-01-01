@@ -6,15 +6,82 @@ import {
   QuoteMatchType,
 } from './types';
 
-// Common legal Bates stamp pattern: e.g., STATE-BWC-0009, DEF-DEP-0018, EX-0003, STATE-0001, AUTH-VT-0001, DOC-0002, APEX-0012, WP-THORNE-0001
-const BATES_CODE_REGEX =
-  /\b([A-Z]{2,10}(?:-[A-Z0-9]{1,12})*-\d{2,6})\b/i;
+// Common legal Bates stamp pattern: e.g., STATE-BWC-0009, DEF-DEP-0018, EX-0003, PROD-0001, PLT-0042, THORNE-0014
+export const BATES_CODE_SOURCE = '[A-Z]{2,10}(?:-[A-Z0-9]{1,12})*-\\d{2,6}';
+
+const BATES_CODE_REGEX = new RegExp(`\\b(${BATES_CODE_SOURCE})\\b`, 'i');
+
+// Matches any bracketed record pinpoint containing a general Bates code OR explicit page/paragraph/timestamp/depo-line anchor
+export const BRACKETED_RECORD_PINPOINT_SOURCE =
+  `\\[(?:[^\\]\\n]{0,60}\\b${BATES_CODE_SOURCE}[^\\]\\n]{0,80}|[^\\]\\n]{2,80}(?:\\b(?:[Pp][Pp]?\\.?|[Pp][Aa][Gg][Ee])\\s*\\d+|¶¶?\\s*\\d+|\\b(?:[Pp][Aa][Rr][Aa]\\.?|[Pp][Aa][Rr][Aa][Gg][Rr][Aa][Pp][Hh])\\s*\\d+|\\b\\d{1,2}:\\d{2}:\\d{2}\\b|\\b\\d{1,4}:\\d{1,2}(?:[–-]\\d{1,2})?\\b)[^\\]\\n]{0,40})\\]`;
+
+// Matches a bare (unbracketed) general Bates code with optional range/page/paragraph/timestamp suffix
+export const BARE_BATES_WITH_PINPOINT_SOURCE =
+  `${BATES_CODE_SOURCE}(?:[–-]${BATES_CODE_SOURCE}|[–-]\\d{2,6})?(?:,\\s*(?:[Pp][Pp]?\\.?\\s*\\d+(?:[–-]\\d+)?|¶¶?\\s*\\d+(?:[–-]\\d+)?|\\d{1,2}:\\d{2}:\\d{2}))?`;
+
+export const LINE_HAS_RECORD_PINPOINT_REGEX = new RegExp(
+  `\\b${BATES_CODE_SOURCE}\\b|${BRACKETED_RECORD_PINPOINT_SOURCE}`,
+  'i'
+);
 
 const EXPLICIT_BATES_MARKER_REGEX =
   /\[BATES:\s*([A-Z0-9]+(?:-[A-Z0-9]+)*)(?:\s*\|\s*(?:PAGE\s*(\d+)|([^|\]]+)))?(?:\s*\|\s*([^\]]+))?\]/i;
 
 const EXPLICIT_PAGE_HEADER_REGEX =
   /^(?:---\s*)?(?:\[\s*)?(?:PAGE|P\.)\s*(\d+)(?:\s*of\s*\d+)?(?:\s*\])?(?:\s*---)?$/i;
+
+/**
+ * Splits a chronology citation field into individual clickable pinpoint segments.
+ * Handles semicolon separators (`;`) as well as comparison separators (` vs. `, ` vs `, ` v. ` when contrasting exhibits).
+ */
+export function splitChronologyCitations(sourceCitation: string): string[] {
+  if (!sourceCitation || !sourceCitation.trim()) return [];
+  return sourceCitation
+    .split(/\s*;\s*|\s+\bvs\.?\s+/i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Derives an appropriate document-level Bates range from parsed page labels if present,
+ * otherwise picks the next unused `EX-XXXX` label based on existing matter documents.
+ */
+export function computeAutoBatesRange(
+  existingDocs: Pick<MatterDocument, 'batesRange'>[],
+  parsedPages?: Array<{ batesLabel?: string }>
+): string {
+  const embeddedLabels = (parsedPages || [])
+    .map((p) => p.batesLabel?.trim().toUpperCase())
+    .filter((l): l is string => Boolean(l));
+  if (embeddedLabels.length > 0) {
+    const first = embeddedLabels[0];
+    const last = embeddedLabels[embeddedLabels.length - 1];
+    if (first === last) return first;
+    const firstParsed = parseBatesRange(first);
+    const lastParsed = parseBatesRange(last);
+    if (
+      firstParsed &&
+      lastParsed &&
+      firstParsed.prefix === lastParsed.prefix &&
+      lastParsed.startNum >= firstParsed.startNum
+    ) {
+      return `${first} to ${last}`;
+    }
+    return first;
+  }
+
+  let maxExNum = 0;
+  for (const doc of existingDocs) {
+    const m = /\bEX-(\d{2,6})\b/gi;
+    let hit: RegExpExecArray | null;
+    while ((hit = m.exec(doc.batesRange || '')) !== null) {
+      const n = parseInt(hit[1], 10);
+      if (Number.isFinite(n) && n > maxExNum) maxExNum = n;
+    }
+  }
+  const nextNum = Math.max(maxExNum + 1, existingDocs.length + 1);
+  return `EX-${String(nextNum).padStart(4, '0')}`;
+}
 
 export interface ParsedBatesRange {
   prefix: string;
@@ -449,12 +516,22 @@ function tokenizeContentWords(text: string): string[] {
     .filter((w) => w.length >= 3 && !stopWords.has(w));
 }
 
-/**
- * Maps a normalized substring match back to the original slice of `haystack`
- * so the renderer can highlight the exact original characters.
- */
-function findExactSliceInOriginal(haystack: string, rawNeedle: string): string | null {
-  const normNeedle = normalizeForQuoteMatch(rawNeedle).toLowerCase();
+export function findNormalizedSpanInText(
+  haystack: string,
+  rawNeedle: string
+): { start: number; end: number } | null {
+  if (!haystack || !rawNeedle) return null;
+  const trimmedNeedle = rawNeedle.trim();
+  if (trimmedNeedle.length < 3) return null;
+
+  const lowerHay = haystack.toLowerCase();
+  const lowerNeedle = trimmedNeedle.toLowerCase();
+  const directIdx = lowerHay.indexOf(lowerNeedle);
+  if (directIdx !== -1) {
+    return { start: directIdx, end: directIdx + lowerNeedle.length };
+  }
+
+  const normNeedle = normalizeForQuoteMatch(trimmedNeedle).toLowerCase();
   if (!normNeedle || normNeedle.length < 4) return null;
 
   // Build normalized string with char-index map back to original `haystack`
@@ -492,7 +569,19 @@ function findExactSliceInOriginal(haystack: string, rawNeedle: string): string |
   const endNormIdx = matchIdx + normNeedle.length - 1;
   const endOrig =
     endNormIdx < origIndices.length ? origIndices[endNormIdx] + 1 : haystack.length;
-  return haystack.slice(startOrig, endOrig);
+  return { start: startOrig, end: endOrig };
+}
+
+/**
+ * Maps a normalized substring match back to the original slice of `haystack`
+ * so the renderer can highlight the exact original characters.
+ */
+function findExactSliceInOriginal(haystack: string, rawNeedle: string): string | null {
+  const normNeedle = normalizeForQuoteMatch(rawNeedle);
+  if (normNeedle.length < 4) return null;
+  const span = findNormalizedSpanInText(haystack, rawNeedle);
+  if (!span) return null;
+  return haystack.slice(span.start, span.end);
 }
 
 /**
@@ -621,7 +710,17 @@ export function evaluateQuoteFidelity(
   // 2. Ellipsis-tolerant near-exact pass
   for (const doc of orderedDocs) {
     const pages = getDocumentPages(doc);
-    for (const page of pages) {
+    const orderedPages =
+      preferredDocId === doc.id && preferredPageNumber
+        ? [...pages].sort((a, b) =>
+            a.pageNumber === preferredPageNumber
+              ? -1
+              : b.pageNumber === preferredPageNumber
+              ? 1
+              : a.pageNumber - b.pageNumber
+          )
+        : pages;
+    for (const page of orderedPages) {
       const ellipsisMatch = matchEllipsisQuote(page.text, quote);
       if (ellipsisMatch) {
         return {
@@ -915,6 +1014,7 @@ export function resolveSourcePinpoint(
   let matchedBates: string | undefined;
 
   // 1. Match via Bates / Exhibit label (strongest signal)
+  let matchedBySpecificPageBates = false;
   if (parsed.batesLabels.length > 0) {
     // Prefer non-work-product exhibits when a Bates code is referenced inside a draft motion
     const sortedDocs = [...documents].sort((a, b) => {
@@ -931,6 +1031,13 @@ export function resolveSourcePinpoint(
           matchedDoc = doc;
           matchedPage = res.exactPage;
           matchedBates = bates;
+          // Distinguish a unique page-level Bates match from a single exhibit-wide Bates label shared across all pages
+          const pagesWithSameBates = pages.filter(
+            (p) => p.batesLabel && p.batesLabel.toUpperCase() === bates.toUpperCase()
+          );
+          matchedBySpecificPageBates =
+            Boolean(res.exactPage) &&
+            (pages.length <= 1 || pagesWithSameBates.length === 1);
           break;
         }
       }
@@ -986,7 +1093,9 @@ export function resolveSourcePinpoint(
   const docPages = getDocumentPages(matchedDoc);
 
   // Refine target page using explicit pageNumber, timestamp, or paragraphNumber
+  let hasExplicitPageAnchor = matchedBySpecificPageBates;
   if (parsed.pageNumber !== undefined) {
+    hasExplicitPageAnchor = true;
     const explicitPage = docPages.find((p) => p.pageNumber === parsed.pageNumber);
     if (explicitPage) {
       matchedPage = explicitPage;
@@ -1003,26 +1112,35 @@ export function resolveSourcePinpoint(
 
   if (parsed.timestamp) {
     const tsPage = docPages.find((p) => p.text.includes(parsed.timestamp!));
-    if (tsPage) matchedPage = tsPage;
+    if (tsPage) {
+      matchedPage = tsPage;
+      hasExplicitPageAnchor = true;
+    }
   }
 
-  if (parsed.paragraphNumber !== undefined && !matchedPage) {
-    const paraRegex = new RegExp(`(?:^|\\n)\\s*(?:¶\\s*${parsed.paragraphNumber}\\b|${parsed.paragraphNumber}\\.\\s)`);
+  if (parsed.paragraphNumber !== undefined && (!matchedPage || !hasExplicitPageAnchor)) {
+    const paraRegex = new RegExp(
+      `(?:^|\\n)\\s*(?:¶\\s*${parsed.paragraphNumber}\\b|${parsed.paragraphNumber}\\.\\s)`
+    );
     const directParaPage = docPages.find((p) => paraRegex.test(p.text));
     if (directParaPage) {
       matchedPage = directParaPage;
+      hasExplicitPageAnchor = true;
     } else {
       const rangeParaPage = docPages.find(
         (p) =>
           parsed.paragraphNumber! >= p.paragraphStart &&
           parsed.paragraphNumber! <= (p.paragraphEnd ?? p.paragraphStart)
       );
-      if (rangeParaPage) matchedPage = rangeParaPage;
+      if (rangeParaPage) {
+        matchedPage = rangeParaPage;
+        hasExplicitPageAnchor = true;
+      }
     }
   }
 
-  const targetPage = matchedPage ?? docPages[0];
-  const targetPageNumber = targetPage?.pageNumber ?? parsed.pageNumber ?? 1;
+  let targetPage = matchedPage ?? docPages[0];
+  let targetPageNumber = targetPage?.pageNumber ?? parsed.pageNumber ?? 1;
 
   // Determine the best passage to highlight in amber
   let highlightText: string | undefined;
@@ -1044,6 +1162,21 @@ export function resolveSourcePinpoint(
     if (bestQuoteResult && bestQuoteResult.matchType !== 'NOT_FOUND') {
       quoteFidelity = bestQuoteResult;
       highlightText = bestQuoteResult.matchedExcerpt;
+      // If the pinpoint didn't lock onto a specific page (e.g., exhibit-level [EX-0001] or [Affidavit]),
+      // jump directly to the page where the supporting quote was actually found so the highlight is visible.
+      if (
+        bestQuoteResult.pageNumber !== undefined &&
+        bestQuoteResult.pageNumber !== targetPageNumber &&
+        !hasExplicitPageAnchor
+      ) {
+        const quotePage = docPages.find(
+          (p) => p.pageNumber === bestQuoteResult!.pageNumber
+        );
+        if (quotePage) {
+          targetPage = quotePage;
+          targetPageNumber = quotePage.pageNumber;
+        }
+      }
     } else if (bestQuoteResult) {
       quoteFidelity = bestQuoteResult;
     }
@@ -1057,12 +1190,19 @@ export function resolveSourcePinpoint(
   }
 
   if (!highlightText && parsed.paragraphNumber !== undefined && targetPage) {
-    const paraRegex = new RegExp(
-      `(?:^|\\n)([^\\n]*(?:¶\\s*${parsed.paragraphNumber}\\b|^\\s*${parsed.paragraphNumber}\\.\\s)[^\\n]*)`
-    );
-    const m = paraRegex.exec(targetPage.text);
-    if (m?.[1]) {
-      highlightText = m[1].trim();
+    const paraNum = parsed.paragraphNumber;
+    const paraLine = targetPage.text
+      .split('\n')
+      .find((line) => {
+        const trimmedLine = line.trim();
+        return (
+          new RegExp(`\\b¶\\s*${paraNum}\\b`).test(trimmedLine) ||
+          new RegExp(`^¶\\s*${paraNum}\\b`).test(trimmedLine) ||
+          new RegExp(`^${paraNum}\\.\\s`).test(trimmedLine)
+        );
+      });
+    if (paraLine) {
+      highlightText = paraLine.trim();
     }
   }
 
@@ -1079,7 +1219,7 @@ export function resolveSourcePinpoint(
     documentId: matchedDoc.id,
     documentTitle: matchedDoc.title,
     pageNumber: targetPageNumber,
-    batesLabel: matchedBates || targetPage?.batesLabel,
+    batesLabel: targetPage?.batesLabel || matchedBates,
     paragraphNumber: parsed.paragraphNumber,
     timestamp: parsed.timestamp,
     highlightText,

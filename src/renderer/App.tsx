@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AdversarialReviewMode,
   AgentProgressEvent,
@@ -17,7 +17,12 @@ import {
   ThreadMessage,
 } from '../shared/types';
 import {
+  BARE_BATES_WITH_PINPOINT_SOURCE,
+  BRACKETED_RECORD_PINPOINT_SOURCE,
+  LINE_HAS_RECORD_PINPOINT_REGEX,
+  computeAutoBatesRange,
   evaluateQuoteFidelity,
+  normalizeForQuoteMatch,
   resolveSourcePinpoint,
 } from '../shared/sourceVerification';
 import { ipcBridge } from './lib/bridge';
@@ -233,8 +238,84 @@ interface InlineCitationRenderOptions {
   onOpenQuoteInSource?: (fidelity: QuoteFidelityResult) => void;
 }
 
-const LINE_HAS_RECORD_PINPOINT_REGEX =
-  /\b(?:DEF|STATE|EX|DOC|WP|AUTH|APEX)-[A-Z0-9-]+|\[[^\]\n]{2,80}\b(?:p\.|pp\.|page|¶|\d{1,2}:\d{2}:\d{2})[^\]\n]*\]/i;
+const STATIC_LEGAL_CITATION_SOURCE =
+  '\\d{4}\\s+VT\\s+\\d+|\\d+\\s+V\\.S\\.A\\.\\s+§\\s*\\d+[a-z0-9()]*|T\\.C\\.A\\.\\s+§\\s*[\\d-]+|Tenn\\.\\s+Code\\s+Ann\\.\\s+§\\s*[\\d-a-z()]+|V\\.R\\.Cr\\.P\\.\\s+\\d+[a-z0-9()]*|V\\.R\\.E\\.\\s+\\d+[a-z0-9()]*|Article\\s+11';
+
+const STATIC_LEGAL_CITATION_EXACT_REGEX = new RegExp(
+  `^(?:${STATIC_LEGAL_CITATION_SOURCE})$`
+);
+
+const findPreferredTargetNearQuote = (
+  quoteSegment: string,
+  lineText: string | undefined,
+  documents: MatterDocument[]
+): { docId?: string; pageNumber?: number; adjacentPinpoint: boolean } => {
+  if (!lineText || documents.length === 0) {
+    return { adjacentPinpoint: false };
+  }
+  const quoteIdx = lineText.indexOf(quoteSegment);
+  const pinpointSearchRegex = new RegExp(
+    `${BRACKETED_RECORD_PINPOINT_SOURCE}|(?<![A-Z0-9-])${BARE_BATES_WITH_PINPOINT_SOURCE}\\b`,
+    'gi'
+  );
+  const matches: Array<{ raw: string; index: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = pinpointSearchRegex.exec(lineText)) !== null) {
+    matches.push({ raw: m[0], index: m.index });
+  }
+  if (matches.length === 0) {
+    return { adjacentPinpoint: false };
+  }
+
+  // Prefer the pinpoint immediately following the quote, else the nearest pinpoint on the line
+  const quoteEnd = quoteIdx !== -1 ? quoteIdx + quoteSegment.length : -1;
+  const sortedMatches = [...matches].sort((a, b) => {
+    if (quoteEnd === -1) return a.index - b.index;
+    const aAfter = a.index >= quoteEnd ? a.index - quoteEnd : Number.POSITIVE_INFINITY;
+    const bAfter = b.index >= quoteEnd ? b.index - quoteEnd : Number.POSITIVE_INFINITY;
+    if (aAfter !== bAfter) return aAfter - bAfter;
+    return Math.abs(a.index - quoteIdx) - Math.abs(b.index - quoteIdx);
+  });
+
+  const nearestDist =
+    quoteIdx === -1
+      ? 0
+      : Math.min(
+          Math.abs(sortedMatches[0].index - quoteEnd),
+          Math.abs(quoteIdx - (sortedMatches[0].index + sortedMatches[0].raw.length))
+        );
+
+  for (const cand of sortedMatches) {
+    const cleaned = cand.raw.replace(/^\[|\]$/g, '');
+    const firstSeg = cleaned.includes(';') ? cleaned.split(';')[0].trim() : cleaned;
+    const resolved = resolveSourcePinpoint(firstSeg, documents);
+    if (resolved) {
+      return {
+        docId: resolved.documentId,
+        pageNumber: resolved.pageNumber,
+        adjacentPinpoint: nearestDist <= 120,
+      };
+    }
+  }
+  return { adjacentPinpoint: nearestDist <= 80 };
+};
+
+const isQuoteInAuditedAuthorities = (
+  quoteSegment: string,
+  citationAudit?: CitationAuditEntry[]
+): boolean => {
+  if (!citationAudit || citationAudit.length === 0) return false;
+  const normQ = normalizeForQuoteMatch(
+    quoteSegment.replace(/^["'\u201C\u2018]+|["'\u201D\u2019]+$/g, '')
+  ).toLowerCase();
+  if (normQ.length < 8) return false;
+  return citationAudit.some((entry) =>
+    (entry.draftQuotes || []).some((dq) => {
+      const normDq = normalizeForQuoteMatch(dq).toLowerCase();
+      return normDq === normQ || normDq.includes(normQ) || normQ.includes(normDq);
+    })
+  );
+};
 
 const getQuoteFidelityBadgeStyle = (matchType: QuoteFidelityResult['matchType']) => {
   switch (matchType) {
@@ -361,9 +442,24 @@ const renderTextWithQuoteBadges = (
   return parts.map((segment, idx) => {
     if (!segment) return null;
     if (idx % 2 === 1) {
-      const fidelity = evaluateQuoteFidelity(segment, options.documents!);
+      const preferred = findPreferredTargetNearQuote(
+        segment,
+        options.lineText,
+        options.documents!
+      );
+      const fidelity = evaluateQuoteFidelity(
+        segment,
+        options.documents!,
+        preferred.docId,
+        preferred.pageNumber
+      );
+      const isAuthorityQuote = isQuoteInAuditedAuthorities(
+        segment,
+        options.citationAudit
+      );
       const shouldShowBadge =
-        fidelity.matchType !== 'NOT_FOUND' || lineHasRecordPinpoint;
+        fidelity.matchType !== 'NOT_FOUND' ||
+        (lineHasRecordPinpoint && preferred.adjacentPinpoint && !isAuthorityQuote);
 
       if (!shouldShowBadge) {
         return <React.Fragment key={`${keyPrefix}-q-${idx}`}>{segment}</React.Fragment>;
@@ -453,16 +549,12 @@ const highlightCitationsOnly = (
     .sort((a, b) => b.length - a.length)
     .map(escapeRegex);
 
-  const bracketedPinpointPattern =
-    '\\[(?:[^\\]\\n]{0,60}\\b(?:DEF|STATE|EX|DOC|WP|AUTH|APEX)-[A-Z0-9-]+[^\\]\\n]{0,80})\\]';
-  const bareBatesWithPinpoint =
-    '(?:DEF|STATE|EX|DOC|WP|AUTH|APEX)-[A-Z0-9-]+(?:–[A-Z0-9-]+)?(?:,\\s*(?:pp?\\.?\\s*\\d+(?:[–-]\\d+)?|¶¶?\\s*\\d+(?:[–-]\\d+)?|\\d{1,2}:\\d{2}:\\d{2}))?';
-  const staticCore =
-    `${bareBatesWithPinpoint}|\\d{4}\\s+VT\\s+\\d+|\\d+\\s+V\\.S\\.A\\.\\s+§\\s*\\d+[a-z0-9()]*|T\\.C\\.A\\.\\s+§\\s*[\\d-]+|Tenn\\.\\s+Code\\s+Ann\\.\\s+§\\s*[\\d-a-z()]+|V\\.R\\.Cr\\.P\\.\\s+\\d+[a-z0-9()]*|V\\.R\\.E\\.\\s+\\d+[a-z0-9()]*|Article\\s+11`;
+  const bareBatesWithPinpoint = `(?<![A-Z0-9-])${BARE_BATES_WITH_PINPOINT_SOURCE}\\b`;
+  const staticCore = `${STATIC_LEGAL_CITATION_SOURCE}`;
   const combinedSource =
     extraParts.length > 0
-      ? `(${bracketedPinpointPattern}|${extraParts.join('|')}|\\b(?:${staticCore})\\b)`
-      : `(${bracketedPinpointPattern}|\\b(?:${staticCore})\\b)`;
+      ? `(${BRACKETED_RECORD_PINPOINT_SOURCE}|${extraParts.join('|')}|${bareBatesWithPinpoint}|\\b(?:${staticCore})\\b)`
+      : `(${BRACKETED_RECORD_PINPOINT_SOURCE}|${bareBatesWithPinpoint}|\\b(?:${staticCore})\\b)`;
   const citationRegex = new RegExp(combinedSource, 'g');
   const parts = text.split(citationRegex);
   return parts.map((part, i) => {
@@ -613,13 +705,21 @@ const highlightCitationsOnly = (
         return clickablePinpoint;
       }
 
+      if (STATIC_LEGAL_CITATION_EXACT_REGEX.test(part.trim())) {
+        return (
+          <code
+            key={`${keyPrefix}-${i}`}
+            className="px-1.5 py-0.5 mx-0.5 rounded bg-white/[0.06] border border-white/[0.07] text-sky-300/95 font-mono text-[12px]"
+          >
+            {part}
+          </code>
+        );
+      }
+
       return (
-        <code
-          key={`${keyPrefix}-${i}`}
-          className="px-1.5 py-0.5 mx-0.5 rounded bg-white/[0.06] border border-white/[0.07] text-sky-300/95 font-mono text-[12px]"
-        >
-          {part}
-        </code>
+        <React.Fragment key={`${keyPrefix}-${i}`}>
+          {renderTextWithQuoteBadges(part, `${keyPrefix}-u-${i}`, options)}
+        </React.Fragment>
       );
     }
     return (
@@ -916,6 +1016,47 @@ const renderCalmLegalContent = (
   );
 };
 
+interface MemoizedLegalContentProps {
+  content: string;
+  msgId: string;
+  citationAudit?: CitationAuditEntry[];
+  documents?: MatterDocument[];
+  activePopoverKeyForMsg: string | null;
+  onTogglePopover: (key: string | null) => void;
+  onOpenExternalUrl: (url: string) => void;
+  onOpenSourcePinpoint: (pinpoint: string, surroundingText?: string) => void;
+  onOpenQuoteInSource: (fidelity: QuoteFidelityResult) => void;
+}
+
+const MemoizedLegalContent: React.FC<MemoizedLegalContentProps> = React.memo(
+  ({
+    content,
+    msgId,
+    citationAudit,
+    documents,
+    activePopoverKeyForMsg,
+    onTogglePopover,
+    onOpenExternalUrl,
+    onOpenSourcePinpoint,
+    onOpenQuoteInSource,
+  }) => {
+    return (
+      <>
+        {renderCalmLegalContent(content, {
+          msgId,
+          citationAudit,
+          documents,
+          activePopoverKey: activePopoverKeyForMsg,
+          onTogglePopover,
+          onOpenExternalUrl,
+          onOpenSourcePinpoint,
+          onOpenQuoteInSource,
+        })}
+      </>
+    );
+  }
+);
+
 export const App: React.FC = () => {
   const [state, setState] = useState<AppBootstrapState | null>(null);
   const [loading, setLoading] = useState(true);
@@ -965,28 +1106,36 @@ export const App: React.FC = () => {
     setActiveSourceTarget(null);
   }, [state?.activeMatterId]);
 
-  const handleOpenSourcePinpoint = (pinpoint: string, surroundingText?: string) => {
-    if (!state?.documents?.length) return;
-    const resolved = resolveSourcePinpoint(pinpoint, state.documents, surroundingText);
-    if (!resolved) return;
-    setIsRightPaneVisible(true);
-    setRightPaneTab('corpus');
-    setSelectedDocId(resolved.documentId);
-    setActiveSourceTarget({
-      documentId: resolved.documentId,
-      documentTitle: resolved.documentTitle,
-      pageNumber: resolved.pageNumber,
-      batesLabel: resolved.batesLabel,
-      paragraphNumber: resolved.paragraphNumber,
-      timestamp: resolved.timestamp,
-      highlightText: resolved.highlightText,
-      quoteFidelity: resolved.quoteFidelity,
-      rawPinpoint: resolved.rawPinpoint,
-      nonce: Date.now(),
-    });
-  };
+  const handleOpenExternalUrl = useCallback((url: string) => {
+    ipcBridge.openExternalUrl(url);
+  }, []);
 
-  const handleOpenQuoteInSource = (fidelity: QuoteFidelityResult) => {
+  const handleOpenSourcePinpoint = useCallback(
+    (pinpoint: string, surroundingText?: string) => {
+      const docs = state?.documents;
+      if (!docs?.length) return;
+      const resolved = resolveSourcePinpoint(pinpoint, docs, surroundingText);
+      if (!resolved) return;
+      setIsRightPaneVisible(true);
+      setRightPaneTab('corpus');
+      setSelectedDocId(resolved.documentId);
+      setActiveSourceTarget({
+        documentId: resolved.documentId,
+        documentTitle: resolved.documentTitle,
+        pageNumber: resolved.pageNumber,
+        batesLabel: resolved.batesLabel,
+        paragraphNumber: resolved.paragraphNumber,
+        timestamp: resolved.timestamp,
+        highlightText: resolved.highlightText,
+        quoteFidelity: resolved.quoteFidelity,
+        rawPinpoint: resolved.rawPinpoint,
+        nonce: Date.now(),
+      });
+    },
+    [state?.documents]
+  );
+
+  const handleOpenQuoteInSource = useCallback((fidelity: QuoteFidelityResult) => {
     if (!fidelity.documentId) return;
     setIsRightPaneVisible(true);
     setRightPaneTab('corpus');
@@ -1003,7 +1152,7 @@ export const App: React.FC = () => {
         : `p. ${fidelity.pageNumber ?? 1}`,
       nonce: Date.now(),
     });
-  };
+  }, []);
 
   // Tucked-away trace & peer review drawers — each section expands independently
   const [expandedReviewMsgIds, setExpandedReviewMsgIds] = useState<
@@ -3498,28 +3647,38 @@ export const App: React.FC = () => {
                               Showing initial pre-review draft before automated citation & opposing counsel cures.
                             </span>
                           </div>
-                          {renderCalmLegalContent(msg.initialDraftBeforeReview, {
-                            msgId: `${msg.id}-init`,
-                            citationAudit,
-                            documents: state.documents,
-                            activePopoverKey: activeCitationPopoverKey,
-                            onTogglePopover: setActiveCitationPopoverKey,
-                            onOpenExternalUrl: (url) => ipcBridge.openExternalUrl(url),
-                            onOpenSourcePinpoint: handleOpenSourcePinpoint,
-                            onOpenQuoteInSource: handleOpenQuoteInSource,
-                          })}
+                          <MemoizedLegalContent
+                            content={msg.initialDraftBeforeReview}
+                            msgId={`${msg.id}-init`}
+                            citationAudit={citationAudit}
+                            documents={state.documents}
+                            activePopoverKeyForMsg={
+                              activeCitationPopoverKey?.startsWith(`${msg.id}-init:`)
+                                ? activeCitationPopoverKey
+                                : null
+                            }
+                            onTogglePopover={setActiveCitationPopoverKey}
+                            onOpenExternalUrl={handleOpenExternalUrl}
+                            onOpenSourcePinpoint={handleOpenSourcePinpoint}
+                            onOpenQuoteInSource={handleOpenQuoteInSource}
+                          />
                         </div>
                       ) : (
-                        renderCalmLegalContent(effectiveMsgContent, {
-                          msgId: msg.id,
-                          citationAudit,
-                          documents: state.documents,
-                          activePopoverKey: activeCitationPopoverKey,
-                          onTogglePopover: setActiveCitationPopoverKey,
-                          onOpenExternalUrl: (url) => ipcBridge.openExternalUrl(url),
-                          onOpenSourcePinpoint: handleOpenSourcePinpoint,
-                          onOpenQuoteInSource: handleOpenQuoteInSource,
-                        })
+                        <MemoizedLegalContent
+                          content={effectiveMsgContent}
+                          msgId={msg.id}
+                          citationAudit={citationAudit}
+                          documents={state.documents}
+                          activePopoverKeyForMsg={
+                            activeCitationPopoverKey?.startsWith(`${msg.id}:`)
+                              ? activeCitationPopoverKey
+                              : null
+                          }
+                          onTogglePopover={setActiveCitationPopoverKey}
+                          onOpenExternalUrl={handleOpenExternalUrl}
+                          onOpenSourcePinpoint={handleOpenSourcePinpoint}
+                          onOpenQuoteInSource={handleOpenQuoteInSource}
+                        />
                       )}
                     </div>
                   </div>
@@ -3625,8 +3784,10 @@ export const App: React.FC = () => {
                       if (ipcBridge.isElectron()) {
                         const parsed = await ipcBridge.pickDocxFile();
                         if (parsed) {
-                          const docCount = state.documents.length + 1;
-                          const bates = `EX-${String(docCount).padStart(4, '0')}`;
+                          const bates = computeAutoBatesRange(
+                            state.documents,
+                            parsed.pages
+                          );
                           const updated = await ipcBridge.createDocument({
                             matterId: activeMatter.id,
                             title: parsed.suggestedTitle,

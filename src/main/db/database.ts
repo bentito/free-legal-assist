@@ -1054,12 +1054,17 @@ export class LegalDatabase {
     this.db.run('DELETE FROM document_pages WHERE document_id = ?', [documentId]);
     const parsedRange = parseBatesRange(batesRange);
     const saved: DocumentPageAnchor[] = [];
+    const usedIds = new Set<string>();
 
     for (let i = 0; i < pages.length; i++) {
       const p = pages[i];
       const pageNum = Math.max(1, Number(p.pageNumber) || i + 1);
-      const id =
+      let id =
         'id' in p && p.id ? String(p.id) : `${documentId}-p${pageNum}`;
+      if (usedIds.has(id)) {
+        id = `${documentId}-p${pageNum}-${i + 1}`;
+      }
+      usedIds.add(id);
       const batesLabel =
         p.batesLabel || formatBatesForPage(parsedRange, pageNum) || undefined;
       const anchor: DocumentPageAnchor = {
@@ -1210,18 +1215,47 @@ export class LegalDatabase {
     stmt.free();
 
     const newContent = payload.content !== undefined ? payload.content : String(r.content);
+    const oldBatesRange = String(r.bates_range || '');
     const newBatesRange =
-      payload.batesRange !== undefined ? payload.batesRange.trim() : String(r.bates_range);
-    const existingPages =
-      payload.content === undefined &&
-      payload.batesRange === undefined &&
-      payload.pages === undefined
-        ? this.listDocumentPages(docId)
-        : undefined;
-    const derivedPages =
-      payload.pages ??
-      existingPages ??
-      deriveDocumentPagesFromContent(newContent, { batesRange: newBatesRange });
+      payload.batesRange !== undefined ? payload.batesRange.trim() : oldBatesRange;
+    const oldParsedRange = parseBatesRange(oldBatesRange);
+    const newParsedRange = parseBatesRange(newBatesRange);
+
+    let derivedPages: Array<ParsedDocumentPage | DocumentPageAnchor>;
+    if (payload.pages) {
+      derivedPages = payload.pages;
+    } else if (payload.content === undefined) {
+      // Preserve real PDF/DOCX page boundaries when only metadata (title, category, batesRange, summary) changed
+      const existingPages = this.listDocumentPages(docId);
+      if (existingPages.length > 0) {
+        derivedPages =
+          payload.batesRange !== undefined
+            ? existingPages.map((p) => {
+                const oldDerivedLabel = formatBatesForPage(oldParsedRange, p.pageNumber);
+                const newDerivedLabel = formatBatesForPage(newParsedRange, p.pageNumber);
+                // Replace label if it was absent or came from the old batesRange; keep distinct embedded Bates stamps
+                const shouldUpdateLabel =
+                  !p.batesLabel ||
+                  (oldDerivedLabel !== undefined &&
+                    p.batesLabel.toUpperCase() === oldDerivedLabel.toUpperCase());
+                return {
+                  ...p,
+                  batesLabel: shouldUpdateLabel
+                    ? newDerivedLabel ?? p.batesLabel
+                    : p.batesLabel,
+                };
+              })
+            : existingPages;
+      } else {
+        derivedPages = deriveDocumentPagesFromContent(newContent, {
+          batesRange: newBatesRange,
+        });
+      }
+    } else {
+      derivedPages = deriveDocumentPagesFromContent(newContent, {
+        batesRange: newBatesRange,
+      });
+    }
 
     const updated: MatterDocument = {
       id: String(r.id),

@@ -765,12 +765,12 @@ function registerIpcHandlers(): void {
         fileName: payload.fileName,
         category: payload.category,
         batesRange: payload.batesRange || 'DOC-0001',
-        pageCount: Math.max(
-          1,
-          payload.pageCount ||
-            payload.pages?.length ||
-            Math.ceil(payload.content.length / 1800)
-        ),
+        pageCount:
+          payload.pageCount && payload.pageCount > 0
+            ? payload.pageCount
+            : payload.pages && payload.pages.length > 0
+            ? payload.pages.length
+            : 0,
         summary: payload.summary,
         content: payload.content,
         pages: payload.pages?.map((p) => ({

@@ -6,6 +6,7 @@ import {
   FolderSyncResult,
   MatterDocument,
 } from '../../shared/types';
+import { computeAutoBatesRange } from '../../shared/sourceVerification';
 import { LegalDatabase } from '../db/database';
 import {
   parseDocumentBuffer,
@@ -166,7 +167,9 @@ export class MatterFolderWatcher {
       .sort((a, b) => a.name.localeCompare(b.name));
 
     const newDocuments: MatterDocument[] = [];
-    let nextBatesIndex = existingDocs.length + 1;
+    const trackedDocsForBates: Array<Pick<MatterDocument, 'batesRange'>> = [
+      ...existingDocs,
+    ];
 
     for (const entry of candidateFiles) {
       const fullPath = path.join(resolvedPath, entry.name);
@@ -174,8 +177,8 @@ export class MatterFolderWatcher {
         const buffer = fs.readFileSync(fullPath);
         const parsed = parseDocumentBuffer(buffer, entry.name);
         const now = new Date().toISOString();
-        const batesRange = `EX-${String(nextBatesIndex).padStart(4, '0')}`;
-        nextBatesIndex++;
+        const batesRange = computeAutoBatesRange(trackedDocsForBates, parsed.pages);
+        trackedDocsForBates.push({ batesRange });
 
         const docId = `doc-sync-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const newDoc: MatterDocument = {

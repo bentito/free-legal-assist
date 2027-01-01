@@ -13,9 +13,11 @@ import {
   SourceVerificationTarget,
 } from '../../shared/types';
 import {
+  computeAutoBatesRange,
   deriveDocumentPagesFromContent,
-  normalizeForQuoteMatch,
+  findNormalizedSpanInText,
   resolveSourcePinpoint,
+  splitChronologyCitations,
 } from '../../shared/sourceVerification';
 import { ipcBridge } from '../lib/bridge';
 import {
@@ -277,8 +279,7 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
   };
 
   const saveParsedDocxDirectly = async (parsed: ParsedDocxPreview) => {
-    const nextBatesNum = documents.length + 1;
-    const autoBates = `EX-${String(nextBatesNum).padStart(4, '0')}`;
+    const autoBates = computeAutoBatesRange(documents, parsed.pages);
     const category = inferCategoryFromFileName(parsed.fileName);
     await onCreateDocument({
       matterId,
@@ -407,39 +408,44 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
       ? sourceTarget
       : null;
 
-  // Jump to exact page & open detail view when a source pinpoint chip is clicked
-  useEffect(() => {
-    if (!activeSourceForDoc || activeDocPages.length === 0) return;
-    setIsInspectorDetailOpen(true);
-    setIsEditingDoc(false);
-    let targetIdx = 0;
+  const resolvedSourcePageIndex = useMemo(() => {
+    if (!activeSourceForDoc || activeDocPages.length === 0) return -1;
     if (activeSourceForDoc.pageNumber !== undefined) {
       const exactIdx = activeDocPages.findIndex(
         (p) => p.pageNumber === activeSourceForDoc.pageNumber
       );
-      if (exactIdx !== -1) {
-        targetIdx = exactIdx;
-      } else {
-        // Fallback to closest indexed page
-        let bestDist = Infinity;
-        activeDocPages.forEach((p, idx) => {
-          const d = Math.abs(p.pageNumber - activeSourceForDoc.pageNumber!);
-          if (d < bestDist) {
-            bestDist = d;
-            targetIdx = idx;
-          }
-        });
-      }
-    } else if (activeSourceForDoc.batesLabel) {
+      if (exactIdx !== -1) return exactIdx;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      activeDocPages.forEach((p, idx) => {
+        const d = Math.abs(p.pageNumber - activeSourceForDoc.pageNumber!);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = idx;
+        }
+      });
+      return bestIdx;
+    }
+    if (activeSourceForDoc.batesLabel) {
       const bIdx = activeDocPages.findIndex(
         (p) =>
           p.batesLabel?.toUpperCase() ===
           activeSourceForDoc.batesLabel?.toUpperCase()
       );
-      if (bIdx !== -1) targetIdx = bIdx;
+      if (bIdx !== -1) return bIdx;
     }
-    setCurrentPageIndex(targetIdx);
-  }, [activeSourceForDoc?.nonce, activeSourceForDoc?.documentId, activeDocPages]);
+    return 0;
+  }, [activeSourceForDoc, activeDocPages]);
+
+  // Jump to exact page, clear stale search, and open detail view when a source pinpoint chip is clicked
+  useEffect(() => {
+    if (!activeSourceForDoc || resolvedSourcePageIndex === -1) return;
+    setIsInspectorDetailOpen(true);
+    setIsEditingDoc(false);
+    setExhibitSearchQuery('');
+    setActiveSearchMatchIdx(0);
+    setCurrentPageIndex(resolvedSourcePageIndex);
+  }, [activeSourceForDoc?.nonce, activeSourceForDoc?.documentId, resolvedSourcePageIndex]);
 
   // Reset page index & search when manually switching to another exhibit
   useEffect(() => {
@@ -448,6 +454,7 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
       (!sourceTarget || sourceTarget.documentId !== activeDoc.id)
     ) {
       setCurrentPageIndex(0);
+      setExhibitSearchQuery('');
       setActiveSearchMatchIdx(0);
     }
   }, [activeDoc?.id]);
@@ -491,14 +498,22 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
   }, [exhibitSearchQuery, activeDocPages]);
 
   useEffect(() => {
-    setActiveSearchMatchIdx(0);
-    if (exhibitSearchMatches.length > 0 && exhibitViewMode === 'page') {
-      const onCurrentPage = exhibitSearchMatches.some(
+    if (exhibitSearchMatches.length === 0) {
+      setActiveSearchMatchIdx(0);
+      return;
+    }
+    if (exhibitViewMode === 'page') {
+      const firstOnCurrentPage = exhibitSearchMatches.find(
         (m) => m.pageIndex === safePageIndex
       );
-      if (!onCurrentPage) {
+      if (firstOnCurrentPage) {
+        setActiveSearchMatchIdx(firstOnCurrentPage.globalIndex);
+      } else {
+        setActiveSearchMatchIdx(0);
         setCurrentPageIndex(exhibitSearchMatches[0].pageIndex);
       }
+    } else {
+      setActiveSearchMatchIdx(0);
     }
   }, [exhibitSearchQuery]);
 
@@ -551,10 +566,10 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
   const findVerificationSpanInText = (
     pageText: string,
     target: SourceVerificationTarget | null,
-    pageNumber: number
+    pageIndex: number
   ): { start: number; end: number } | null => {
     if (!target || !pageText) return null;
-    if (target.pageNumber !== undefined && target.pageNumber !== pageNumber) {
+    if (resolvedSourcePageIndex !== -1 && pageIndex !== resolvedSourcePageIndex) {
       return null;
     }
     const candidates = [
@@ -565,43 +580,8 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
     ].filter((c): c is string => Boolean(c && c.trim().length >= 3));
 
     for (const needle of candidates) {
-      const lowerHay = pageText.toLowerCase();
-      const lowerNeedle = needle.trim().toLowerCase();
-      const directIdx = lowerHay.indexOf(lowerNeedle);
-      if (directIdx !== -1) {
-        return { start: directIdx, end: directIdx + lowerNeedle.length };
-      }
-
-      // Normalized whitespace/smart-quote search mapped back to original char offsets
-      const normNeedle = normalizeForQuoteMatch(needle).toLowerCase();
-      if (normNeedle.length < 4) continue;
-      const normChars: string[] = [];
-      const origIndices: number[] = [];
-      let prevSpace = false;
-      for (let i = 0; i < pageText.length; i++) {
-        let ch = pageText[i];
-        if (ch === '\u201C' || ch === '\u201D') ch = '"';
-        else if (ch === '\u2018' || ch === '\u2019') ch = "'";
-        else if (ch === '\u2013' || ch === '\u2014') ch = '-';
-        if (/\s/.test(ch)) {
-          if (normChars.length === 0 || prevSpace) continue;
-          normChars.push(' ');
-          origIndices.push(i);
-          prevSpace = true;
-        } else {
-          normChars.push(ch.toLowerCase());
-          origIndices.push(i);
-          prevSpace = false;
-        }
-      }
-      const normHay = normChars.join('');
-      const normIdx = normHay.indexOf(normNeedle);
-      if (normIdx !== -1) {
-        const s = origIndices[normIdx];
-        const eIdx = normIdx + normNeedle.length - 1;
-        const e = eIdx < origIndices.length ? origIndices[eIdx] + 1 : pageText.length;
-        return { start: s, end: e };
-      }
+      const span = findNormalizedSpanInText(pageText, needle);
+      if (span) return span;
     }
     return null;
   };
@@ -615,7 +595,7 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
     const verifySpan = findVerificationSpanInText(
       text,
       activeSourceForDoc,
-      page.pageNumber
+      pageIndex
     );
 
     const pageSearchMatches = searchQ
@@ -1885,8 +1865,28 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
                                   page,
                                   pageIndex,
                                 }))
-                            ).map(({ page, pageIndex }) => (
-                              <div key={page.id} className="p-2.5 space-y-1.5">
+                            ).map(({ page, pageIndex }) => {
+                              const isTargetPageWithoutSpan =
+                                !exhibitSearchQuery.trim() &&
+                                activeSourceForDoc !== null &&
+                                pageIndex === resolvedSourcePageIndex &&
+                                !findVerificationSpanInText(
+                                  page.text || '',
+                                  activeSourceForDoc,
+                                  pageIndex
+                                );
+                              return (
+                              <div
+                                key={page.id}
+                                ref={
+                                  isTargetPageWithoutSpan
+                                    ? (el) => {
+                                        if (el) activeHighlightRef.current = el;
+                                      }
+                                    : undefined
+                                }
+                                className="p-2.5 space-y-1.5"
+                              >
                                 <div className="flex flex-wrap items-center justify-between gap-1.5 pb-1 border-b border-white/[0.05] text-[10px] font-mono text-zinc-500">
                                   <div className="flex items-center gap-1.5">
                                     <span className="px-1.5 py-0.2 rounded bg-white/[0.05] text-zinc-300">
@@ -1915,7 +1915,8 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
                                   {renderHighlightedPageText(page, pageIndex)}
                                 </pre>
                               </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
                       )}
@@ -2030,11 +2031,8 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
                           {fact.eventDescription}
                         </p>
                         <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                          {fact.sourceCitation
-                            .split(';')
-                            .map((s) => s.trim())
-                            .filter(Boolean)
-                            .map((citeSegment, cIdx) => {
+                          {splitChronologyCitations(fact.sourceCitation).map(
+                            (citeSegment, cIdx) => {
                               const resolved = resolveSourcePinpoint(
                                 citeSegment,
                                 documents,

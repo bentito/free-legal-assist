@@ -127,6 +127,10 @@ export class LegalToolExecutor {
             rawOutput = 'Document list is empty.';
           } else {
             const allPages = this.db.listDocumentPages(target.id);
+            const hasExplicitFilter =
+              pageStart !== undefined ||
+              pageEnd !== undefined ||
+              Boolean(batesFilter);
             const filteredPages = allPages.filter((p) => {
               if (batesFilter && p.batesLabel?.toUpperCase() !== batesFilter) {
                 return false;
@@ -139,25 +143,47 @@ export class LegalToolExecutor {
               }
               return true;
             });
-            const pagesToShow = filteredPages.length > 0 ? filteredPages : allPages;
-            const formattedPages =
-              pagesToShow.length > 0
-                ? pagesToShow
-                    .map((p) => {
-                      const headerBits = [
-                        `Page ${p.pageNumber} of ${target.pageCount}`,
-                        p.batesLabel ? `Bates: ${p.batesLabel}` : null,
-                        p.sectionTitle ? `Section: ${p.sectionTitle}` : null,
-                        `¶¶ ${p.paragraphStart}${p.paragraphEnd && p.paragraphEnd !== p.paragraphStart ? `–${p.paragraphEnd}` : ''}`,
-                      ]
-                        .filter(Boolean)
-                        .join(' | ');
-                      return `--- [${headerBits}] ---\n${p.text}`;
-                    })
-                    .join('\n\n')
-                : target.content;
-            resultSummary = `Read ${pagesToShow.length > 0 ? `${pagesToShow.length} indexed page(s)` : 'full text'} & Bates pinpoints from ${target.title} (${target.batesRange}).`;
-            rawOutput = `DOCUMENT: ${target.title}\nFILE: ${target.fileName}\nBATES: ${target.batesRange}\nTOTAL PAGES: ${target.pageCount}\n\n${formattedPages}`;
+
+            if (hasExplicitFilter && filteredPages.length === 0) {
+              const requestedDesc = [
+                batesFilter ? `batesLabel=${batesFilter}` : null,
+                pageStart !== undefined && pageEnd !== undefined && pageStart === pageEnd
+                  ? `page=${pageStart}`
+                  : pageStart !== undefined || pageEnd !== undefined
+                  ? `pages=${pageStart ?? 1}-${pageEnd ?? target.pageCount}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(', ');
+              const availableSummary = allPages
+                .map(
+                  (p) =>
+                    `p. ${p.pageNumber}${p.batesLabel ? ` (${p.batesLabel})` : ''}`
+                )
+                .join(', ');
+              resultSummary = `No indexed page matched filter (${requestedDesc}) in ${target.title}.`;
+              rawOutput = `DOCUMENT: ${target.title}\nFILE: ${target.fileName}\nBATES: ${target.batesRange}\nTOTAL PAGES: ${target.pageCount}\nFILTER NOT FOUND: Requested ${requestedDesc}, which is not indexed in this document.\nAVAILABLE INDEXED PAGES: ${availableSummary || 'none'}`;
+            } else {
+              const pagesToShow = hasExplicitFilter ? filteredPages : allPages;
+              const formattedPages =
+                pagesToShow.length > 0
+                  ? pagesToShow
+                      .map((p) => {
+                        const headerBits = [
+                          `Page ${p.pageNumber} of ${target.pageCount}`,
+                          p.batesLabel ? `Bates: ${p.batesLabel}` : null,
+                          p.sectionTitle ? `Section: ${p.sectionTitle}` : null,
+                          `¶¶ ${p.paragraphStart}${p.paragraphEnd && p.paragraphEnd !== p.paragraphStart ? `–${p.paragraphEnd}` : ''}`,
+                        ]
+                          .filter(Boolean)
+                          .join(' | ');
+                        return `--- [${headerBits}] ---\n${p.text}`;
+                      })
+                      .join('\n\n')
+                  : target.content;
+              resultSummary = `Read ${pagesToShow.length > 0 ? `${pagesToShow.length} indexed page(s)` : 'full text'} & Bates pinpoints from ${target.title} (${target.batesRange}).`;
+              rawOutput = `DOCUMENT: ${target.title}\nFILE: ${target.fileName}\nBATES: ${target.batesRange}\nTOTAL PAGES: ${target.pageCount}\n\n${formattedPages}`;
+            }
           }
           break;
         }
@@ -211,10 +237,8 @@ export class LegalToolExecutor {
             };
 
             this.db.insertDocumentVersion(newVer);
-            this.db.insertDocument({
-              ...workProductDoc,
+            this.db.updateDocument(workProductDoc.id, {
               content: newContentStr,
-              updatedAt: new Date().toISOString(),
             });
 
             resultSummary = `Generated Redline Version v${nextVersionNum} for "${workProductDoc.title}".`;
