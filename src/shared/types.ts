@@ -218,6 +218,7 @@ export interface FolderSyncResult {
   folderExists: boolean;
   syncedCount: number;
   updatedCount?: number;
+  removedCount?: number;
   skippedCount?: number;
   newDocuments: MatterDocument[];
   updatedDocuments?: MatterDocument[];
@@ -316,6 +317,7 @@ export interface MatterDocument {
   exhibitGroup?: string;
   sourceFilePath?: string;
   fileMtimeMs?: number;
+  fileSizeBytes?: number;
   contentSha256?: string;
   extractionStatus?: DocumentExtractionStatus;
   category: DocumentCategory;

@@ -1399,26 +1399,45 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
                   )}
 
                   {docxPreviewMeta && !showAddDocForm && (
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-emerald-300/90 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1.5 rounded-lg">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
-                        <span>Indexed {docxPreviewMeta.fileName}:</span>
-                        <span>{docxPreviewMeta.stats.headingCount} headings</span>
-                        <span>•</span>
-                        <span>
-                          {docxPreviewMeta.stats.numberedParagraphCount} numbered paras
-                        </span>
-                        <span>•</span>
-                        <span>{docxPreviewMeta.stats.tableCount} tables</span>
+                    docxPreviewMeta.extractionStatus === 'scanned_no_text' ? (
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-amber-200 bg-amber-500/10 border border-amber-500/30 px-2.5 py-1.5 rounded-lg">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <AlertCircle className="w-3 h-3 text-amber-400 shrink-0" />
+                          <span>
+                            Uploaded {docxPreviewMeta.fileName} (Scanned / No Text Layer — {docxPreviewMeta.pageCount}{' '}
+                            page{docxPreviewMeta.pageCount === 1 ? '' : 's'}). Click <strong>Extract Text</strong> below to index for search.
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setDocxPreviewMeta(null)}
+                          className="text-zinc-400 hover:text-zinc-200 ml-1"
+                        >
+                          Dismiss
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setDocxPreviewMeta(null)}
-                        className="text-zinc-400 hover:text-zinc-200 ml-1"
-                      >
-                        Dismiss
-                      </button>
-                    </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-emerald-300/90 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1.5 rounded-lg">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                          <span>Indexed {docxPreviewMeta.fileName}:</span>
+                          <span>{docxPreviewMeta.stats.headingCount} headings</span>
+                          <span>•</span>
+                          <span>
+                            {docxPreviewMeta.stats.numberedParagraphCount} numbered paras
+                          </span>
+                          <span>•</span>
+                          <span>{docxPreviewMeta.stats.tableCount} tables</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setDocxPreviewMeta(null)}
+                          className="text-zinc-400 hover:text-zinc-200 ml-1"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    )
                   )}
 
                   {showAddDocForm && (

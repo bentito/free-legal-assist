@@ -2612,9 +2612,39 @@ export function parsePdfBuffer(
   }
 
   const hasImageObjects = /\/Subtype\s*\/Image\b/.test(rawLatin);
-  const readableAlnumCount = rawBody.replace(/[^a-zA-Z0-9]/g, '').length;
+  const stripBoilerplateForScanCheck = (text: string): string =>
+    text
+      .replace(/\b[A-Z]{2,12}(?:-[A-Z0-9]{1,8}){0,3}-\d{2,7}\b/g, ' ')
+      .replace(/\bPage\s+\d+(?:\s+of\s+\d+)?\b/gi, ' ')
+      .replace(/[^a-zA-Z0-9]/g, '');
+
+  const substantiveAlnumCount = stripBoilerplateForScanCheck(rawBody).length;
+  const effectiveDetectedPages = Math.max(
+    1,
+    mappedAnyPageText && pages.length > 0
+      ? pages.length
+      : detectedPageCount > 0
+      ? detectedPageCount
+      : pages.length
+  );
+  const sparsePagesCount =
+    mappedAnyPageText && pages.length >= 2
+      ? pages.filter((p) => stripBoilerplateForScanCheck(p.text).length < 20).length
+      : 0;
+  const predominantlyScannedPages =
+    mappedAnyPageText &&
+    pages.length >= 2 &&
+    sparsePagesCount / pages.length >= 0.6;
+  const lowAvgCharsPerPage =
+    effectiveDetectedPages >= 2 &&
+    substantiveAlnumCount / effectiveDetectedPages < 25;
+
   const isScannedNoText =
-    rawBody.trim().length === 0 || (hasImageObjects && readableAlnumCount < 20);
+    rawBody.trim().length === 0 ||
+    (hasImageObjects &&
+      (substantiveAlnumCount < 20 ||
+        predominantlyScannedPages ||
+        lowAvgCharsPerPage));
 
   const content =
     !isScannedNoText && rawBody.length > 0

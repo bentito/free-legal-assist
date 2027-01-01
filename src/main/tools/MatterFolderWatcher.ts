@@ -60,6 +60,7 @@ interface DiscoveredFolderFile {
   relativePath: string;
   exhibitGroup?: string;
   mtimeMs: number;
+  sizeBytes: number;
 }
 
 function normalizeRelativePath(relPath: string): string {
@@ -132,6 +133,7 @@ function collectSupportedFilesRecursively(
               relativePath: rel,
               exhibitGroup: formatExhibitGroup(rel),
               mtimeMs: Math.trunc(stat.mtimeMs),
+              sizeBytes: stat.size,
             });
           }
         } catch {
@@ -150,6 +152,7 @@ function collectSupportedFilesRecursively(
             relativePath: rel,
             exhibitGroup: formatExhibitGroup(rel),
             mtimeMs: Math.trunc(stat.mtimeMs),
+            sizeBytes: stat.size,
           });
         } catch {
           // Ignore unreadable or transient files
@@ -261,9 +264,39 @@ export class MatterFolderWatcher {
 
     const existingByRelativePath = new Map<string, MatterDocument>();
     const existingLegacyByFileName = new Map<string, MatterDocument>();
+    const missingSyncedBySha = new Map<string, MatterDocument[]>();
+    const discoveredRelKeys = new Set(
+      discoveredFiles.map((f) => f.relativePath.trim().toLowerCase())
+    );
+    const normalizedRootWithSep = resolvedPath.endsWith(path.sep)
+      ? resolvedPath
+      : `${resolvedPath}${path.sep}`;
+
+    const isSyncedFromThisFolder = (doc: MatterDocument): boolean => {
+      if (doc.category === 'WORK_PRODUCT') return false;
+      if (doc.id.startsWith('doc-sync-')) return true;
+      if (
+        doc.sourceFilePath &&
+        path.resolve(doc.sourceFilePath).startsWith(normalizedRootWithSep)
+      ) {
+        return true;
+      }
+      return false;
+    };
+
     for (const doc of existingDocs) {
       if (doc.relativePath) {
-        existingByRelativePath.set(doc.relativePath.trim().toLowerCase(), doc);
+        const relKey = doc.relativePath.trim().toLowerCase();
+        existingByRelativePath.set(relKey, doc);
+        if (
+          isSyncedFromThisFolder(doc) &&
+          !discoveredRelKeys.has(relKey) &&
+          doc.contentSha256
+        ) {
+          const list = missingSyncedBySha.get(doc.contentSha256) || [];
+          list.push(doc);
+          missingSyncedBySha.set(doc.contentSha256, list);
+        }
       } else {
         const key = doc.fileName.trim().toLowerCase();
         if (!existingLegacyByFileName.has(key)) {
@@ -274,7 +307,10 @@ export class MatterFolderWatcher {
 
     const newDocuments: MatterDocument[] = [];
     const updatedDocuments: MatterDocument[] = [];
+    const matchedDocIds = new Set<string>();
     let skippedCount = 0;
+    let removedCount = 0;
+    let dbDirty = false;
 
     const trackedDocsForBates: Array<Pick<MatterDocument, 'batesRange'>> = [
       ...existingDocs,
@@ -289,10 +325,14 @@ export class MatterFolderWatcher {
 
       try {
         if (existingMatch) {
-          // Fast-path: identical mtime and already hashed -> unchanged
+          matchedDocIds.add(existingMatch.id);
+
+          // Fast-path: identical mtime AND identical byte size AND already hashed -> unchanged
           if (
             existingMatch.fileMtimeMs !== undefined &&
             existingMatch.fileMtimeMs === entry.mtimeMs &&
+            existingMatch.fileSizeBytes !== undefined &&
+            existingMatch.fileSizeBytes === entry.sizeBytes &&
             existingMatch.contentSha256 &&
             existingMatch.relativePath === entry.relativePath
           ) {
@@ -306,74 +346,142 @@ export class MatterFolderWatcher {
             .update(buffer)
             .digest('hex');
 
-          // Content hash unchanged (e.g., mtime touched or legacy doc gaining hash metadata)
+          // Content hash unchanged (e.g., mtime touched or legacy doc gaining hash/size metadata)
           if (
             existingMatch.contentSha256 &&
             existingMatch.contentSha256 === contentSha256
           ) {
-            this.db.updateDocument(existingMatch.id, {
-              relativePath: entry.relativePath,
-              exhibitGroup: entry.exhibitGroup,
-              sourceFilePath: entry.fullPath,
-              fileMtimeMs: entry.mtimeMs,
-              contentSha256,
-            });
+            this.db.updateDocument(
+              existingMatch.id,
+              {
+                relativePath: entry.relativePath,
+                exhibitGroup: entry.exhibitGroup,
+                sourceFilePath: entry.fullPath,
+                fileMtimeMs: entry.mtimeMs,
+                fileSizeBytes: entry.sizeBytes,
+                contentSha256,
+              },
+              false
+            );
+            dbDirty = true;
             skippedCount++;
             continue;
           }
 
           const parsed = parseDocumentBuffer(buffer, entry.fileName);
 
+          // Preserve locally OCR-extracted text if the underlying PDF still has no embedded text layer
+          if (
+            existingMatch.extractionStatus === 'extracted' &&
+            parsed.extractionStatus === 'scanned_no_text'
+          ) {
+            this.db.updateDocument(
+              existingMatch.id,
+              {
+                relativePath: entry.relativePath,
+                exhibitGroup: entry.exhibitGroup,
+                sourceFilePath: entry.fullPath,
+                fileMtimeMs: entry.mtimeMs,
+                fileSizeBytes: entry.sizeBytes,
+                contentSha256,
+              },
+              false
+            );
+            dbDirty = true;
+            skippedCount++;
+            continue;
+          }
+
           // Legacy doc without stored hash whose parsed text is identical: backfill hash without reporting spurious update
           if (
             !existingMatch.contentSha256 &&
             parsed.content === existingMatch.content
           ) {
-            this.db.updateDocument(existingMatch.id, {
-              relativePath: entry.relativePath,
-              exhibitGroup: entry.exhibitGroup,
-              sourceFilePath: entry.fullPath,
-              fileMtimeMs: entry.mtimeMs,
-              contentSha256,
-              extractionStatus: parsed.extractionStatus,
-            });
+            this.db.updateDocument(
+              existingMatch.id,
+              {
+                relativePath: entry.relativePath,
+                exhibitGroup: entry.exhibitGroup,
+                sourceFilePath: entry.fullPath,
+                fileMtimeMs: entry.mtimeMs,
+                fileSizeBytes: entry.sizeBytes,
+                contentSha256,
+                extractionStatus: parsed.extractionStatus,
+              },
+              false
+            );
+            dbDirty = true;
             skippedCount++;
             continue;
           }
 
           // File was genuinely modified: re-index pages and chunks in place (zero duplicates)
-          const updatedDoc = this.db.updateDocument(existingMatch.id, {
-            title: parsed.suggestedTitle || existingMatch.title || entry.fileName,
-            content: parsed.content,
-            summary:
-              parsed.summary ||
-              parsed.content.replace(/\s+/g, ' ').trim().slice(0, 140) ||
-              `Re-indexed from matter folder (${entry.relativePath})`,
-            pageCount: Math.max(
-              1,
-              parsed.pageCount || Math.ceil(parsed.content.length / 1800)
-            ),
-            pages: parsed.pages,
-            relativePath: entry.relativePath,
-            exhibitGroup: entry.exhibitGroup,
-            sourceFilePath: entry.fullPath,
-            fileMtimeMs: entry.mtimeMs,
-            contentSha256,
-            extractionStatus: parsed.extractionStatus,
-          });
+          const updatedDoc = this.db.updateDocument(
+            existingMatch.id,
+            {
+              title: parsed.suggestedTitle || existingMatch.title || entry.fileName,
+              fileName: entry.fileName,
+              content: parsed.content,
+              summary:
+                parsed.summary ||
+                parsed.content.replace(/\s+/g, ' ').trim().slice(0, 140) ||
+                `Re-indexed from matter folder (${entry.relativePath})`,
+              pageCount: Math.max(
+                1,
+                parsed.pageCount || Math.ceil(parsed.content.length / 1800)
+              ),
+              pages: parsed.pages,
+              relativePath: entry.relativePath,
+              exhibitGroup: entry.exhibitGroup,
+              sourceFilePath: entry.fullPath,
+              fileMtimeMs: entry.mtimeMs,
+              fileSizeBytes: entry.sizeBytes,
+              contentSha256,
+              extractionStatus: parsed.extractionStatus,
+            },
+            false
+          );
           if (updatedDoc) {
+            dbDirty = true;
             existingByRelativePath.set(relKey, updatedDoc);
             updatedDocuments.push(updatedDoc);
           }
           continue;
         }
 
-        // Brand-new file discovered (top-level or nested subfolder)
+        // Brand-new path discovered (could be a renamed/moved synced file or genuinely new file)
         const buffer = fs.readFileSync(entry.fullPath);
         const contentSha256 = crypto
           .createHash('sha256')
           .update(buffer)
           .digest('hex');
+
+        // Detect rename/move of an existing synced file via matching SHA-256 -> update in place (preserves ID & OCR)
+        const movedCandidates = missingSyncedBySha.get(contentSha256);
+        const movedDoc = movedCandidates?.shift();
+        if (movedDoc) {
+          matchedDocIds.add(movedDoc.id);
+          const relocated = this.db.updateDocument(
+            movedDoc.id,
+            {
+              fileName: entry.fileName,
+              relativePath: entry.relativePath,
+              exhibitGroup: entry.exhibitGroup,
+              sourceFilePath: entry.fullPath,
+              fileMtimeMs: entry.mtimeMs,
+              fileSizeBytes: entry.sizeBytes,
+              contentSha256,
+            },
+            false
+          );
+          if (relocated) {
+            dbDirty = true;
+            existingByRelativePath.set(relKey, relocated);
+            updatedDocuments.push(relocated);
+          }
+          continue;
+        }
+
         const parsed = parseDocumentBuffer(buffer, entry.fileName);
         const now = new Date().toISOString();
         const batesRange = computeAutoBatesRange(trackedDocsForBates, parsed.pages);
@@ -389,6 +497,7 @@ export class MatterFolderWatcher {
           exhibitGroup: entry.exhibitGroup,
           sourceFilePath: entry.fullPath,
           fileMtimeMs: entry.mtimeMs,
+          fileSizeBytes: entry.sizeBytes,
           contentSha256,
           extractionStatus: parsed.extractionStatus,
           category: inferCategoryFromFileName(entry.relativePath),
@@ -416,20 +525,46 @@ export class MatterFolderWatcher {
           updatedAt: now,
         };
 
-        const inserted = this.db.insertDocument(newDoc);
+        const inserted = this.db.insertDocument(newDoc, false);
+        dbDirty = true;
+        matchedDocIds.add(inserted.id);
         existingByRelativePath.set(relKey, inserted);
         newDocuments.push(inserted);
-      } catch {
-        // Skip unreadable or malformed partial downloads
+      } catch (err) {
+        console.warn(
+          `[MatterFolderWatcher] Skipped unreadable or invalid file "${entry.relativePath}":`,
+          err instanceof Error ? err.message : String(err)
+        );
       }
+    }
+
+    // Prune documents that were previously synced from this folder but have since been deleted on disk
+    for (const doc of existingDocs) {
+      if (matchedDocIds.has(doc.id)) continue;
+      if (!isSyncedFromThisFolder(doc)) continue;
+      const diskPath =
+        doc.sourceFilePath ||
+        (doc.relativePath ? path.join(resolvedPath, doc.relativePath) : '');
+      if (diskPath && !fs.existsSync(diskPath)) {
+        if (this.db.deleteDocument(doc.id, false)) {
+          removedCount++;
+          dbDirty = true;
+        }
+      }
+    }
+
+    // Batch-flush SQLite database once at the end of the sync pass (avoids O(N^2) disk rewrites)
+    if (dbDirty) {
+      this.db.flush();
     }
 
     return {
       matterId,
       resolvedPath,
       folderExists: true,
-      syncedCount: newDocuments.length + updatedDocuments.length,
+      syncedCount: newDocuments.length + updatedDocuments.length + removedCount,
       updatedCount: updatedDocuments.length,
+      removedCount,
       skippedCount,
       newDocuments,
       updatedDocuments,

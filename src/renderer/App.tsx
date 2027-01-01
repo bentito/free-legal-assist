@@ -1524,11 +1524,13 @@ export const App: React.FC = () => {
       if (evt.result.syncedCount > 0) {
         const added = evt.result.newDocuments.length;
         const updated = evt.result.updatedCount ?? 0;
+        const removed = evt.result.removedCount ?? 0;
         const parts: string[] = [];
         if (added > 0) parts.push(`${added} new`);
         if (updated > 0) parts.push(`${updated} updated`);
+        if (removed > 0) parts.push(`${removed} removed`);
         setFolderSyncNotice(
-          `Auto-indexed ${parts.join(' and ') || evt.result.syncedCount} discovery file(s) from matter folder`
+          `Auto-synced ${parts.join(', ') || evt.result.syncedCount} discovery file(s) from matter folder`
         );
         setTimeout(() => setFolderSyncNotice(null), 5000);
       }
@@ -1856,12 +1858,14 @@ export const App: React.FC = () => {
       setState(res.state);
       const added = res.result.newDocuments.length;
       const updated = res.result.updatedCount ?? 0;
+      const removed = res.result.removedCount ?? 0;
       const parts: string[] = [];
       if (added > 0) parts.push(`${added} new`);
       if (updated > 0) parts.push(`${updated} updated`);
+      if (removed > 0) parts.push(`${removed} removed`);
       setFolderSyncNotice(
         res.result.syncedCount > 0
-          ? `Indexed ${parts.join(' and ') || res.result.syncedCount} discovery file(s) from matter folder`
+          ? `Synced ${parts.join(', ') || res.result.syncedCount} discovery file(s) from matter folder`
           : `Matter folder is up to date`
       );
       setTimeout(() => setFolderSyncNotice(null), 4000);

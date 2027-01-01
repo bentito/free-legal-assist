@@ -238,6 +238,10 @@ export class LegalDatabase {
     this.persist();
   }
 
+  public flush(): void {
+    this.persist();
+  }
+
   private persist(): void {
     const data = this.db.export();
     const buffer = Buffer.from(data);
@@ -271,6 +275,7 @@ export class LegalDatabase {
         exhibit_group TEXT,
         source_file_path TEXT,
         file_mtime_ms INTEGER,
+        file_size_bytes INTEGER,
         content_sha256 TEXT,
         extraction_status TEXT,
         category TEXT NOT NULL,
@@ -559,6 +564,9 @@ export class LegalDatabase {
         }
         if (!docsCols.includes('file_mtime_ms')) {
           this.db.run('ALTER TABLE documents ADD COLUMN file_mtime_ms INTEGER;');
+        }
+        if (!docsCols.includes('file_size_bytes')) {
+          this.db.run('ALTER TABLE documents ADD COLUMN file_size_bytes INTEGER;');
         }
         if (!docsCols.includes('content_sha256')) {
           this.db.run('ALTER TABLE documents ADD COLUMN content_sha256 TEXT;');
@@ -989,6 +997,39 @@ export class LegalDatabase {
    * documents, document versions, and chronology facts.
    */
   deleteMatter(matterId: string): { remainingMatters: Matter[]; nextActiveMatterId: string } {
+    // Clean up any persisted raw document blobs on disk (e.g. scanned PDFs) so confidential client files are never left behind
+    try {
+      const docIdsStmt = this.db.prepare('SELECT id FROM documents WHERE matter_id = ?');
+      docIdsStmt.bind([matterId]);
+      const docIdsToPurge: string[] = [];
+      while (docIdsStmt.step()) {
+        const row = docIdsStmt.getAsObject() as Record<string, unknown>;
+        if (row.id) docIdsToPurge.push(String(row.id));
+      }
+      docIdsStmt.free();
+
+      const blobsDir = path.join(this.storageDir, 'document_blobs');
+      if (docIdsToPurge.length > 0 && fs.existsSync(blobsDir)) {
+        const safePrefixes = new Set(
+          docIdsToPurge.map((id) => `${id.replace(/[^a-zA-Z0-9._-]/g, '_')}.`)
+        );
+        for (const file of fs.readdirSync(blobsDir)) {
+          for (const prefix of safePrefixes) {
+            if (file.startsWith(prefix)) {
+              try {
+                fs.unlinkSync(path.join(blobsDir, file));
+              } catch {
+                // Best-effort cleanup
+              }
+              break;
+            }
+          }
+        }
+      }
+    } catch {
+      // Best-effort blob cleanup
+    }
+
     this.db.run('DELETE FROM messages WHERE matter_id = ?', [matterId]);
     this.db.run('DELETE FROM matter_issues WHERE matter_id = ?', [matterId]);
     this.db.run('DELETE FROM document_versions WHERE matter_id = ?', [matterId]);
@@ -1376,6 +1417,10 @@ export class LegalDatabase {
         r.file_mtime_ms !== null && r.file_mtime_ms !== undefined
           ? Number(r.file_mtime_ms)
           : undefined,
+      fileSizeBytes:
+        r.file_size_bytes !== null && r.file_size_bytes !== undefined
+          ? Number(r.file_size_bytes)
+          : undefined,
       contentSha256: r.content_sha256 ? String(r.content_sha256) : undefined,
       extractionStatus: r.extraction_status
         ? (String(r.extraction_status) as DocumentExtractionStatus)
@@ -1430,6 +1475,10 @@ export class LegalDatabase {
           r.file_mtime_ms !== null && r.file_mtime_ms !== undefined
             ? Number(r.file_mtime_ms)
             : undefined,
+        fileSizeBytes:
+          r.file_size_bytes !== null && r.file_size_bytes !== undefined
+            ? Number(r.file_size_bytes)
+            : undefined,
         contentSha256: r.content_sha256 ? String(r.content_sha256) : undefined,
         extractionStatus: r.extraction_status
           ? (String(r.extraction_status) as DocumentExtractionStatus)
@@ -1473,9 +1522,9 @@ export class LegalDatabase {
     this.db.run(
       `INSERT OR REPLACE INTO documents (
         id, matter_id, title, file_name, relative_path, exhibit_group,
-        source_file_path, file_mtime_ms, content_sha256, extraction_status,
+        source_file_path, file_mtime_ms, file_size_bytes, content_sha256, extraction_status,
         category, bates_range, page_count, summary, content, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         doc.id,
         doc.matterId,
@@ -1485,6 +1534,7 @@ export class LegalDatabase {
         doc.exhibitGroup ?? null,
         doc.sourceFilePath ?? null,
         doc.fileMtimeMs ?? null,
+        doc.fileSizeBytes ?? null,
         doc.contentSha256 ?? null,
         inferredExtractionStatus,
         doc.category,
@@ -1516,10 +1566,35 @@ export class LegalDatabase {
     };
   }
 
+  deleteDocument(docId: string, flush = true): boolean {
+    const existing = this.getDocument(docId);
+    if (!existing) return false;
+    this.db.run('DELETE FROM document_chunks WHERE document_id = ?', [docId]);
+    this.db.run('DELETE FROM document_pages WHERE document_id = ?', [docId]);
+    this.db.run('DELETE FROM document_versions WHERE document_id = ?', [docId]);
+    this.db.run('DELETE FROM documents WHERE id = ?', [docId]);
+    try {
+      const blobsDir = path.join(this.storageDir, 'document_blobs');
+      if (fs.existsSync(blobsDir)) {
+        const safePrefix = `${docId.replace(/[^a-zA-Z0-9._-]/g, '_')}.`;
+        for (const file of fs.readdirSync(blobsDir)) {
+          if (file.startsWith(safePrefix)) {
+            fs.unlinkSync(path.join(blobsDir, file));
+          }
+        }
+      }
+    } catch {
+      // Best-effort blob cleanup
+    }
+    if (flush) this.persist();
+    return true;
+  }
+
   updateDocument(
     docId: string,
     payload: {
       title?: string;
+      fileName?: string;
       content?: string;
       category?: DocumentCategory;
       batesRange?: string;
@@ -1530,6 +1605,7 @@ export class LegalDatabase {
       exhibitGroup?: string;
       sourceFilePath?: string;
       fileMtimeMs?: number;
+      fileSizeBytes?: number;
       contentSha256?: string;
       extractionStatus?: DocumentExtractionStatus;
     },
@@ -1591,7 +1667,7 @@ export class LegalDatabase {
       id: String(r.id),
       matterId: String(r.matter_id),
       title: payload.title !== undefined ? payload.title.trim() : String(r.title),
-      fileName: String(r.file_name),
+      fileName: payload.fileName !== undefined ? payload.fileName.trim() : String(r.file_name),
       relativePath:
         payload.relativePath !== undefined
           ? payload.relativePath
@@ -1615,6 +1691,12 @@ export class LegalDatabase {
           ? payload.fileMtimeMs
           : r.file_mtime_ms !== null && r.file_mtime_ms !== undefined
           ? Number(r.file_mtime_ms)
+          : undefined,
+      fileSizeBytes:
+        payload.fileSizeBytes !== undefined
+          ? payload.fileSizeBytes
+          : r.file_size_bytes !== null && r.file_size_bytes !== undefined
+          ? Number(r.file_size_bytes)
           : undefined,
       contentSha256:
         payload.contentSha256 !== undefined

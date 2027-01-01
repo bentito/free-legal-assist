@@ -770,17 +770,21 @@ function registerIpcHandlers(): void {
       const now = new Date().toISOString();
       const docId = `doc-${Date.now()}`;
       let persistedSourcePath = payload.sourceFilePath;
-      if (
-        payload.extractionStatus === 'scanned_no_text' &&
-        payload.rawPdfBase64 &&
-        (!persistedSourcePath || !fs.existsSync(persistedSourcePath))
-      ) {
+      if (payload.extractionStatus === 'scanned_no_text') {
         try {
-          persistedSourcePath = db.saveDocumentBlob(
-            docId,
-            'pdf',
-            Buffer.from(payload.rawPdfBase64, 'base64')
-          );
+          if (payload.rawPdfBase64) {
+            persistedSourcePath = db.saveDocumentBlob(
+              docId,
+              'pdf',
+              Buffer.from(payload.rawPdfBase64, 'base64')
+            );
+          } else if (persistedSourcePath && fs.existsSync(persistedSourcePath)) {
+            persistedSourcePath = db.saveDocumentBlob(
+              docId,
+              'pdf',
+              fs.readFileSync(persistedSourcePath)
+            );
+          }
         } catch (err) {
           console.error('[PDF] Failed persisting scanned PDF blob for extraction:', err);
         }
@@ -881,6 +885,9 @@ function registerIpcHandlers(): void {
       return {
         ...parsed,
         sourceFilePath: filePath,
+        ...(parsed.extractionStatus === 'scanned_no_text'
+          ? { rawPdfBase64: buffer.toString('base64') }
+          : {}),
       };
     }
   );
