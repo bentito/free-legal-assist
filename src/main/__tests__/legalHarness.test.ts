@@ -2954,4 +2954,244 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
     expect(exhaustiveTurn.assistantMessage.content).toContain('FIN-0012');
     expect(exhaustiveTurn.assistantMessage.content).toContain('Scanned PDF Notice');
   });
+
+  it('preserves Search Matter Record results under default multi_llm_default review mode without overwriting Work Product, and runs lossless hierarchical map-reduce with full-batch pre-dispatch PII audit (PR #37 regression)', async () => {
+    const matter = db.listMatters()[0];
+    db.savePrivacyRoutingSettings({ corpusTokenBudget: 4000 });
+    const now = new Date().toISOString();
+
+    const wpBefore = db
+      .listDocuments(matter.id)
+      .find((d) => d.category === 'WORK_PRODUCT');
+    const originalWpContent = wpBefore?.content || '';
+
+    // Create enough matching pages to force >2 map-reduce batches at a 4,000-token budget
+    const filler = 'Detailed ledger narrative for audit review and financial compliance documentation. '.repeat(20);
+    const pages = Array.from({ length: 18 }, (_, idx) => {
+      const p = idx + 1;
+      const bates = `WIRE-${String(p).padStart(4, '0')}`;
+      const witnessNote =
+        p === 18
+          ? 'Authorized by witness Marcus Holloway (SSN 123-45-6789) on final ledger page.'
+          : `Routine sign-off on ledger page ${p}.`;
+      return {
+        id: `doc-wire-p${p}`,
+        documentId: 'doc-wire-prod',
+        pageNumber: p,
+        batesLabel: bates,
+        paragraphStart: 1,
+        paragraphEnd: 2,
+        text: `${bates} WIRE LEDGER: Unauthorized offshore wire transfer #${p} ($${p * 5000}). ${witnessNote}\n${filler}`,
+      };
+    });
+
+    db.insertDocument({
+      id: 'doc-wire-prod',
+      matterId: matter.id,
+      title: 'Offshore Wire Transfer Production',
+      fileName: 'Offshore_Wire_Transfers.pdf',
+      category: 'EXHIBIT',
+      batesRange: 'WIRE-0001–WIRE-0018',
+      pageCount: 18,
+      summary: '18-page offshore wire transfer production.',
+      content: pages.map((p) => p.text).join('\n\n'),
+      pages,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    // 1. Default multi_llm_default mode (offline): Search Matter Record MUST NOT get replaced by Revision Pass
+    //    and MUST NOT overwrite the matter's active WORK_PRODUCT document!
+    const offlineLoop = new LegalAgentLoop(db);
+    const defaultModeTurn = await offlineLoop.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Find every occurrence of "offshore wire transfer"',
+      searchMatterRecord: true,
+      overrideReviewMode: 'multi_llm_default',
+    });
+    expect(defaultModeTurn.assistantMessage.category).toBe('ADVISORY');
+    expect(defaultModeTurn.assistantMessage.content).toContain('WIRE-0001');
+    expect(defaultModeTurn.assistantMessage.content).toContain('WIRE-0018');
+    expect(defaultModeTurn.assistantMessage.adversarialReviews).toHaveLength(0);
+
+    const wpAfterOffline = db
+      .listDocuments(matter.id)
+      .find((d) => d.category === 'WORK_PRODUCT');
+    expect(wpAfterOffline?.content).toBe(originalWpContent);
+
+    // 2. Pre-Dispatch Review Gate inspects ALL batches (including SSN 123-45-6789 on Batch 2+/page 18!)
+    const preDispatch = await offlineLoop.prepareTurnForDispatch({
+      matterId: matter.id,
+      userPrompt: 'Find every occurrence of "offshore wire transfer"',
+      searchMatterRecord: true,
+    });
+    expect(preDispatch.scrubbedCorpusTotalChars).toBeGreaterThan(16000);
+    expect(preDispatch.scrubbedCorpusPreview).not.toContain('123-45-6789');
+    expect(
+      preDispatch.piiAudit.redactedEntries.some(
+        (e) =>
+          e.localValue === '123-45-6789' &&
+          e.placeholder.startsWith('[SSN_REDACTED_')
+      )
+    ).toBe(true);
+
+    // 3. Live multi-batch map-reduce with oversized batch summaries triggers hierarchical reduce
+    //    and preserves hits from EVERY batch (never truncating via .slice) + updates vault & piiAudit
+    const livePayloads: string[] = [];
+    const mockLlm = {
+      hasLiveCredentials: () => true,
+      generateText: async (req: { userPrompt: string }) => {
+        livePayloads.push(req.userPrompt);
+        if (req.userPrompt.includes('EXHAUSTIVE RECORD SEARCH — BATCH')) {
+          const batchMatch = req.userPrompt.match(/BATCH\s+(\d+)\s+OF\s+(\d+)/);
+          const bNum = batchMatch ? batchMatch[1] : '1';
+          const pad = 'Detailed finding narrative preserved verbatim. '.repeat(220);
+          return {
+            text: `Batch ${bNum} preserved marker [BATCH_HIT_${bNum}]. ${pad}`,
+          };
+        }
+        if (req.userPrompt.includes('INTERMEDIATE EXHAUSTIVE RECORD SYNTHESIS')) {
+          const markers = Array.from(
+            req.userPrompt.matchAll(/\[BATCH_HIT_\d+\]/g)
+          ).map((m) => m[0]);
+          return { text: `Intermediate merged: ${markers.join(', ')}` };
+        }
+        const finalMarkers = Array.from(
+          req.userPrompt.matchAll(/\[BATCH_HIT_\d+\]/g)
+        ).map((m) => m[0]);
+        return { text: `Final Consolidated Report: ${finalMarkers.join(', ')}` };
+      },
+    };
+
+    const liveLoop = new LegalAgentLoop(db, {
+      llmClient: mockLlm as unknown as MultiLLMClient,
+    });
+    const liveTurn = await liveLoop.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Find every occurrence of "offshore wire transfer"',
+      searchMatterRecord: true,
+      overrideReviewMode: 'multi_llm_default',
+    });
+
+    const mapCalls = livePayloads.filter((p) =>
+      p.includes('EXHAUSTIVE RECORD SEARCH — BATCH')
+    );
+    expect(mapCalls.length).toBeGreaterThanOrEqual(2);
+    // Verify every single batch marker survived hierarchical reduce into the final report
+    for (let i = 1; i <= mapCalls.length; i++) {
+      expect(liveTurn.assistantMessage.content).toContain(`[BATCH_HIT_${i}]`);
+    }
+    // Verify SSN on last page was scrubbed in outbound map payloads and recorded in piiAudit
+    expect(livePayloads.every((p) => !p.includes('123-45-6789'))).toBe(true);
+    expect(
+      liveTurn.assistantMessage.piiAudit?.redactedEntries.some(
+        (e) =>
+          e.localValue === '123-45-6789' &&
+          e.placeholder.startsWith('[SSN_REDACTED_')
+      )
+    ).toBe(true);
+    // Verify Work Product remained untouched
+    const wpAfterLive = db
+      .listDocuments(matter.id)
+      .find((d) => d.category === 'WORK_PRODUCT');
+    expect(wpAfterLive?.content).toBe(originalWpContent);
+  });
+
+  it('preserves OCR-extracted PDF text across folder re-syncs, detects same-mtime size edits, tracks renames/deletions, and batches DB flush once per sync (PR #37 regression)', () => {
+    const syncRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lexharness-pr37-sync-'));
+    try {
+      const matter = db.listMatters()[0];
+      db.updateMatter({
+        matterId: matter.id,
+        name: matter.name,
+        clientName: matter.clientName,
+        matterNumber: matter.matterNumber,
+        practiceArea: matter.practiceArea,
+        jurisdiction: matter.jurisdiction,
+        citationStyle: matter.citationStyle,
+        folderPath: syncRoot,
+      });
+
+      const subDir = path.join(syncRoot, 'Production A');
+      fs.mkdirSync(subDir, { recursive: true });
+      const scanPath = path.join(subDir, 'police_scan.pdf');
+      const notePath = path.join(subDir, 'witness_note.txt');
+      const extraPath = path.join(subDir, 'extra_memo.txt');
+
+      const scannedPdf = Buffer.from(
+        [
+          '%PDF-1.4',
+          '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+          '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+          '3 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 4 0 R >> >> >> endobj',
+          '4 0 obj << /Type /XObject /Subtype /Image /Width 50 /Height 50 /Length 4 >> stream\n\x00\x01\x02\x03\nendstream endobj',
+          '%%EOF',
+        ].join('\n'),
+        'latin1'
+      );
+      fs.writeFileSync(scanPath, scannedPdf);
+      fs.writeFileSync(notePath, 'Original witness note text.', 'utf8');
+      fs.writeFileSync(extraPath, 'Temporary memo to be deleted later.', 'utf8');
+
+      // 1. Multi-file sync flushes SQLite ONCE (not once per file)
+      const flushSpy = vi.spyOn(db, 'flush');
+      const watcher = new MatterFolderWatcher(db);
+      const sync1 = watcher.syncMatterFolder(matter.id);
+      expect(sync1.newDocuments).toHaveLength(3);
+      expect(flushSpy).toHaveBeenCalledTimes(1);
+      flushSpy.mockRestore();
+
+      // 2. Simulate local OCR extraction on police_scan.pdf, then touch/re-sync without sha -> OCR text preserved!
+      const scanDoc = db
+        .listDocuments(matter.id)
+        .find((d) => d.fileName === 'police_scan.pdf')!;
+      db.updateDocument(scanDoc.id, {
+        content: 'Recovered OCR text: left ankle injury documented on page 1.',
+        extractionStatus: 'extracted',
+        contentSha256: '', // Simulate legacy doc lacking stored hash
+      });
+      const sync2 = watcher.syncMatterFolder(matter.id);
+      expect(sync2.updatedCount).toBe(0);
+      const scanAfterResync = db.getDocument(scanDoc.id);
+      expect(scanAfterResync?.extractionStatus).toBe('extracted');
+      expect(scanAfterResync?.content).toContain('Recovered OCR text');
+
+      // 3. Same-mtime modification with changed byte size MUST still be detected and re-indexed
+      const origStat = fs.statSync(notePath);
+      fs.writeFileSync(
+        notePath,
+        'Original witness note text. AMENDED WITH CRITICAL CONTRADICTION!',
+        'utf8'
+      );
+      fs.utimesSync(notePath, origStat.atime, origStat.mtime);
+      const sync3 = watcher.syncMatterFolder(matter.id);
+      expect(sync3.updatedCount).toBe(1);
+      const noteDoc = db
+        .listDocuments(matter.id)
+        .find((d) => d.fileName === 'witness_note.txt')!;
+      expect(noteDoc.content).toContain('CRITICAL CONTRADICTION');
+
+      // 4. Moving/renaming a synced file updates in place (same doc ID) and deleting removes stale record
+      const movedDir = path.join(syncRoot, 'Depositions');
+      fs.mkdirSync(movedDir, { recursive: true });
+      const movedNotePath = path.join(movedDir, 'witness_note_final.txt');
+      fs.renameSync(notePath, movedNotePath);
+      fs.unlinkSync(extraPath);
+
+      const sync4 = watcher.syncMatterFolder(matter.id);
+      expect(sync4.newDocuments).toHaveLength(0);
+      expect(sync4.updatedCount).toBe(1);
+      expect(sync4.removedCount).toBe(1);
+
+      const movedDoc = db.getDocument(noteDoc.id);
+      expect(movedDoc?.fileName).toBe('witness_note_final.txt');
+      expect(movedDoc?.relativePath).toBe('Depositions/witness_note_final.txt');
+      expect(movedDoc?.exhibitGroup).toBe('Depositions');
+      expect(
+        db.listDocuments(matter.id).some((d) => d.fileName === 'extra_memo.txt')
+      ).toBe(false);
+    } finally {
+      fs.rmSync(syncRoot, { recursive: true, force: true });
+    }
+  });
 });

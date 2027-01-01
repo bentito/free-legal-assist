@@ -13,9 +13,14 @@ import {
 } from '../tools/DocxParser';
 import {
   estimateTokens,
+  extractExplicitPageRequests,
+  rankCorpusChunks,
   searchMatterRecordExhaustive,
 } from '../tools/CorpusSearchIndex';
-import { ScannedPdfExtractor } from '../tools/ScannedPdfExtractor';
+import {
+  parseOsVisionJsonOutput,
+  ScannedPdfExtractor,
+} from '../tools/ScannedPdfExtractor';
 import { LegalDatabase } from '../db/database';
 import { LegalToolExecutor } from '../tools/LegalToolExecutor';
 
@@ -944,6 +949,271 @@ describe('Large-corpus chunked search, token budgeting, and scanned-PDF recovery
       expect(matchedBates.has('MED-0803')).toBe(true); // Vol 41, p. 3
       expect(matchedBates.has('MED-1000')).toBe(true); // Vol 50, p. 20
       expect(exhaustive.totalMatchingDocuments).toBe(5);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not silently cap a single 1,000-page PDF at 12 chunks, enforces sub-4k tool budgets, and supports Unicode/plural/line-break exhaustive recall (PR #37 regression)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexharness-pr37-single1k-'));
+    try {
+      const db = new LegalDatabase(tmpDir);
+      await db.initialize();
+      const now = new Date().toISOString();
+      const matterId = 'matter-single-1000p-pr37';
+      db.insertMatter({
+        id: matterId,
+        name: 'José Müller v. Alpine Care',
+        clientName: 'José Müller',
+        matterNumber: '26-CV-09111',
+        practiceArea: 'general_litigation',
+        jurisdiction: 'Vermont Superior Court',
+        citationStyle: 'The Bluebook (21st Ed.)',
+        folderPath: tmpDir,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const pages = Array.from({ length: 1000 }, (_, idx) => {
+        const pageNum = idx + 1;
+        const batesLabel = `SINGLE-${String(pageNum).padStart(4, '0')}`;
+        let text = `PAGE ${pageNum} (${batesLabel}): Routine administrative intake log entry without clinical findings.`;
+        if (pageNum <= 20) {
+          // 20 matching pages inside ONE single 1,000-page PDF (including PDF line break & Unicode name)
+          text =
+            pageNum === 1
+              ? `PAGE ${pageNum} (${batesLabel}): Medical records summary for José Müller citing ankle\ninjury and bank statement #1.`
+              : `PAGE ${pageNum} (${batesLabel}): Follow-up exam for Jose Muller noted persistent ankle\ninjury and bank statement #${pageNum}.`;
+        }
+        return {
+          id: `doc-1k-p${pageNum}`,
+          documentId: 'doc-single-1000p',
+          pageNumber: pageNum,
+          batesLabel,
+          paragraphStart: 1,
+          paragraphEnd: 2,
+          text,
+        };
+      });
+
+      db.insertDocument(
+        {
+          id: 'doc-single-1000p',
+          matterId,
+          title: 'Consolidated 1000-Page Production',
+          fileName: 'Consolidated_Production.pdf',
+          category: 'EXHIBIT',
+          batesRange: 'SINGLE-0001–SINGLE-1000',
+          pageCount: 1000,
+          summary: 'Single 1,000-page consolidated PDF production.',
+          content: pages.map((p) => p.text).join('\n\n'),
+          pages,
+          createdAt: now,
+          updatedAt: now,
+        },
+        false
+      );
+
+      const docs = db.listDocuments(matterId);
+      const chunks = db.listDocumentChunksForMatter(matterId);
+      expect(chunks.length).toBeGreaterThanOrEqual(1000);
+
+      // 1. Single-PDF ranked retrieval with ample budget (16k) returns ALL 20 hits (not capped at 12!)
+      const rankedAmple = rankCorpusChunks({
+        query: 'ankle injury',
+        chunks,
+        docs,
+        tokenBudget: 16000,
+      });
+      expect(rankedAmple.hits.length).toBe(20);
+      expect(rankedAmple.truncatedByBudget).toBe(false);
+
+      // 2. Tight sub-4k tool budget (1,500 tokens) is strictly honored (not inflated to 4,000!)
+      const executor = new LegalToolExecutor(db);
+      const tightSearch = await executor.executeTool(
+        matterId,
+        'search_matter_corpus',
+        { query: 'ankle injury', tokenBudget: 1500 },
+        'test-model'
+      );
+      expect(estimateTokens(tightSearch.rawOutput)).toBeLessThanOrEqual(1500);
+
+      // 3. Unquoted natural-language exhaustive query ("... across the medical records") finds ALL 20 hits,
+      // even though only page 1 contains the words "medical records" and "ankle\ninjury" spans a newline!
+      const exhNatural = searchMatterRecordExhaustive({
+        query: 'Find every mention of ankle injury across the medical records',
+        chunks,
+        docs,
+        tokenBudget: 8000,
+      });
+      expect(exhNatural.totalMatchingChunks).toBe(20);
+
+      // 4. Plural query ("bank statements") matches singular ("bank statement"), and ASCII query matches accented "José"
+      const exhPlural = searchMatterRecordExhaustive({
+        query: 'Find all occurrences of "bank statements"',
+        chunks,
+        docs,
+        tokenBudget: 8000,
+      });
+      expect(exhPlural.totalMatchingChunks).toBe(20);
+
+      const exhUnicode = searchMatterRecordExhaustive({
+        query: 'José',
+        chunks,
+        docs,
+        tokenBudget: 8000,
+      });
+      expect(exhUnicode.totalMatchingChunks).toBe(20);
+
+      // 5. extractExplicitPageRequests ignores legal citations like Fed. R. Civ. P. 12 / Vt. R. Crim. P. 41 / P.3d,
+      // and matches case-insensitive / multi-hyphen Bates labels
+      const falsePosReqs = extractExplicitPageRequests(
+        'Move to dismiss under Fed. R. Civ. P. 12(b)(6), Vt. R. Crim. P. 41, and State v. Smith, 450 P.3d 123.',
+        docs
+      );
+      expect(falsePosReqs).toHaveLength(0);
+
+      const multiBatesDoc = {
+        ...docs[0],
+        id: 'doc-bwc-multi',
+        pages: [
+          {
+            id: 'bwc-p1',
+            documentId: 'doc-bwc-multi',
+            pageNumber: 1,
+            batesLabel: 'VT-DEF-BWC-0009',
+            paragraphStart: 1,
+            text: 'Bodycam transcript.',
+          },
+        ],
+      };
+      const batesReqs = extractExplicitPageRequests(
+        'Inspect vt-def-bwc-0009 closely.',
+        [multiBatesDoc]
+      );
+      expect(batesReqs).toHaveLength(1);
+      expect(batesReqs[0].batesLabel).toBe('VT-DEF-BWC-0009');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('detects Bates-stamped scanned PDFs, safely parses 1-page PowerShell JSON with brackets, paginates OCR batches, and cleans up PDF blobs on deleteMatter (PR #37 regression)', async () => {
+    // 1. Multi-page scanned PDF that has Bates stamps as a text layer (e.g. Relativity/Acrobat stamped scan)
+    const batesStampedScan = Buffer.from(
+      [
+        '%PDF-1.4',
+        '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+        '2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >> endobj',
+        '3 0 obj << /Type /Page /Parent 2 0 R /Contents 6 0 R /Resources << /XObject << /Im0 9 0 R >> >> >> endobj',
+        '4 0 obj << /Type /Page /Parent 2 0 R /Contents 7 0 R /Resources << /XObject << /Im0 9 0 R >> >> >> endobj',
+        '5 0 obj << /Type /Page /Parent 2 0 R /Contents 8 0 R /Resources << /XObject << /Im0 9 0 R >> >> >> endobj',
+        '6 0 obj << /Length 22 >> stream\nBT (MED-0001) Tj ET\nendstream endobj',
+        '7 0 obj << /Length 22 >> stream\nBT (MED-0002) Tj ET\nendstream endobj',
+        '8 0 obj << /Length 22 >> stream\nBT (MED-0003) Tj ET\nendstream endobj',
+        '9 0 obj << /Type /XObject /Subtype /Image /Width 100 /Height 100 /Length 4 >> stream\n\x00\x01\x02\x03\nendstream endobj',
+        '%%EOF',
+      ].join('\n'),
+      'latin1'
+    );
+    const parsedBatesScan = parsePdfBuffer(batesStampedScan, 'Bates_Stamped_Scan.pdf');
+    expect(parsedBatesScan.extractionStatus).toBe('scanned_no_text');
+    expect(parsedBatesScan.needsTextExtraction).toBe(true);
+
+    // 2. PowerShell 5.1 1-page single-object JSON containing `[EX-0001]` inside text MUST NOT crash JSON.parse
+    const singlePageWinStdout =
+      'WARNING: initializing WinRT\n{"pageNumber":1,"text":"See [EX-0001] for left ankle injury."}';
+    const parsedSingle = parseOsVisionJsonOutput(singlePageWinStdout);
+    expect(parsedSingle.pages).toHaveLength(1);
+    expect(parsedSingle.pages[0].text).toContain('[EX-0001]');
+
+    // 3. Paginated extraction across multiple batches + Windows script integrity checks
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexharness-pr37-ocr-'));
+    try {
+      const db = new LegalDatabase(tmpDir);
+      await db.initialize();
+      const now = new Date().toISOString();
+      const matterId = 'matter-ocr-blob-cleanup';
+      db.insertMatter({
+        id: matterId,
+        name: 'Blob Cleanup Matter',
+        clientName: 'Jane Roe',
+        matterNumber: '26-CV-00999',
+        practiceArea: 'general_litigation',
+        jurisdiction: 'Vermont Superior Court',
+        citationStyle: 'The Bluebook (21st Ed.)',
+        folderPath: tmpDir,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const blobPath = db.saveDocumentBlob('doc-win-scan', 'pdf', batesStampedScan);
+      expect(fs.existsSync(blobPath)).toBe(true);
+
+      db.insertDocument({
+        id: 'doc-win-scan',
+        matterId,
+        title: 'Scanned Bank Production',
+        fileName: 'Scanned_Bank_Production.pdf',
+        sourceFilePath: blobPath,
+        extractionStatus: 'scanned_no_text',
+        category: 'EXHIBIT',
+        batesRange: 'SCAN-0001–SCAN-0005',
+        pageCount: 5,
+        summary: 'Scanned PDF',
+        content: '# Scanned Bank Production\n\n[Note: This PDF appears to be a scanned image without an embedded text layer.]',
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      let capturedWinScript = '';
+      const batchCalls: Array<{ start: number; end: number }> = [];
+      const winExtractor = new ScannedPdfExtractor({
+        platform: 'win32',
+        execRunner: async (_cmd, args) => {
+          const fileIdx = args.indexOf('-File');
+          if (fileIdx !== -1 && args[fileIdx + 1] && fs.existsSync(args[fileIdx + 1])) {
+            capturedWinScript = fs.readFileSync(args[fileIdx + 1], 'utf8');
+          }
+          const start = Number(args[args.indexOf('-StartPage') + 1]);
+          const end = Number(args[args.indexOf('-EndPage') + 1]);
+          batchCalls.push({ start, end });
+          const pages = [];
+          for (let p = start; p <= Math.min(end, 5); p++) {
+            pages.push({ pageNumber: p, text: `BANK-${String(p).padStart(4, '0')} wire entry ${p}` });
+          }
+          return { stdout: JSON.stringify({ totalPages: 5, pages }), stderr: '' };
+        },
+      });
+
+      const { extraction, document } = await winExtractor.extractAndIndexDocument(
+        db,
+        'doc-win-scan',
+        { batchSize: 2 }
+      );
+      expect(extraction.success).toBe(true);
+      expect(extraction.engine).toBe('windows_ocr');
+      expect(extraction.pagesExtracted).toBe(5);
+      expect(batchCalls).toEqual([
+        { start: 1, end: 2 },
+        { start: 3, end: 4 },
+        { start: 5, end: 5 },
+      ]);
+      expect(document?.pages).toHaveLength(5);
+
+      // Verify Windows PowerShell script fixes: Seek(0), WinRT SoftwareBitmap/OcrResult loads, Dispose()
+      expect(capturedWinScript).toContain('$stream.Seek(0)');
+      expect(capturedWinScript).toContain(
+        '[Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]'
+      );
+      expect(capturedWinScript).toContain(
+        '[Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType=WindowsRuntime]'
+      );
+      expect(capturedWinScript).toContain('$bitmap.Dispose()');
+
+      // 4. Deleting the matter removes persisted PDF blobs from disk
+      db.deleteMatter(matterId);
+      expect(fs.existsSync(blobPath)).toBe(false);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
