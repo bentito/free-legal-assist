@@ -7,6 +7,7 @@ import {
 
 export const DEFAULT_CORPUS_TOKEN_BUDGET = 24_000;
 export const MIN_CORPUS_TOKEN_BUDGET = 4_000;
+export const MIN_TOOL_TOKEN_BUDGET = 250;
 export const MAX_CORPUS_TOKEN_BUDGET = 64_000;
 export const DEFAULT_CHUNK_TARGET_TOKENS = 380;
 export const MAX_CHUNK_TOKENS = 520;
@@ -24,6 +25,13 @@ const STOP_WORDS = new Set([
   'such', 'through', 'under', 'very', 'would',
 ]);
 
+const CORPUS_FRAMING_WORDS = new Set([
+  'case', 'corpus', 'discovery', 'doc', 'docs', 'document', 'documents',
+  'entire', 'exhibit', 'exhibits', 'file', 'files', 'full', 'instance',
+  'instances', 'page', 'pages', 'production', 'productions', 'records',
+  'reference', 'references', 'whole',
+]);
+
 export function clampCorpusTokenBudget(raw?: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) {
     return DEFAULT_CORPUS_TOKEN_BUDGET;
@@ -32,6 +40,52 @@ export function clampCorpusTokenBudget(raw?: number): number {
     MAX_CORPUS_TOKEN_BUDGET,
     Math.max(MIN_CORPUS_TOKEN_BUDGET, Math.round(raw))
   );
+}
+
+/**
+ * Clamps per-tool token sub-budgets (e.g. remaining budget for search_matter_corpus
+ * or read_document_pages after reserving manifest overhead) without inflating small
+ * sub-budgets up to MIN_CORPUS_TOKEN_BUDGET.
+ */
+export function clampToolTokenBudget(
+  raw?: number,
+  fallbackBudget = DEFAULT_CORPUS_TOKEN_BUDGET
+): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return clampCorpusTokenBudget(fallbackBudget);
+  }
+  return Math.min(
+    MAX_CORPUS_TOKEN_BUDGET,
+    Math.max(MIN_TOOL_TOKEN_BUDGET, Math.round(raw))
+  );
+}
+
+function foldDiacritics(text: string): string {
+  return text.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
+/**
+ * Generates simple singular/plural variants for English legal & medical search terms
+ * (e.g. `statements` <-> `statement`, `injuries` <-> `injury`).
+ */
+export function expandTermVariants(term: string): string[] {
+  const normalized = foldDiacritics(term.toLowerCase()).trim();
+  if (!normalized || normalized.length < 3) return normalized ? [normalized] : [];
+  const variants = new Set<string>([normalized]);
+  if (normalized.endsWith('ies') && normalized.length > 4) {
+    variants.add(`${normalized.slice(0, -3)}y`);
+  } else if (normalized.endsWith('es') && normalized.length > 4) {
+    variants.add(normalized.slice(0, -2));
+    variants.add(normalized.slice(0, -1));
+  } else if (normalized.endsWith('s') && !normalized.endsWith('ss') && normalized.length > 3) {
+    variants.add(normalized.slice(0, -1));
+  } else {
+    variants.add(`${normalized}s`);
+    if (normalized.endsWith('y') && normalized.length > 3) {
+      variants.add(`${normalized.slice(0, -1)}ies`);
+    }
+  }
+  return Array.from(variants);
 }
 
 /**
@@ -44,25 +98,31 @@ export function estimateTokens(text: string): number {
 }
 
 /**
- * Tokenizes text into normalized search terms while preserving hyphenated Bates
- * stamps (e.g. `state-0042`) AND their individual components (`state`, `0042`).
+ * Tokenizes text into normalized Unicode search terms while preserving hyphenated Bates
+ * stamps (e.g. `state-0042`) AND their individual components (`state`, `0042`),
+ * and adding diacritic-folded forms (e.g. `josé` -> `jose`) for reliable recall.
  */
 export function tokenizeForSearch(text: string): string[] {
   if (!text) return [];
   const lower = text.toLowerCase();
-  const rawTokens = lower.match(/[a-z0-9]+(?:-[a-z0-9]+)*/g);
+  const rawTokens = lower.match(/[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*/gu);
   if (!rawTokens) return [];
 
   const tokens: string[] = [];
-  for (const raw of rawTokens) {
-    if (raw.length >= 2) {
-      tokens.push(raw);
+  const pushToken = (tok: string) => {
+    if (tok.length < 2) return;
+    tokens.push(tok);
+    const folded = foldDiacritics(tok);
+    if (folded !== tok && folded.length >= 2) {
+      tokens.push(folded);
     }
+  };
+
+  for (const raw of rawTokens) {
+    pushToken(raw);
     if (raw.includes('-')) {
       for (const part of raw.split('-')) {
-        if (part.length >= 2) {
-          tokens.push(part);
-        }
+        pushToken(part);
       }
     }
   }
@@ -280,14 +340,16 @@ export function extractContextSnippet(
   if (trimmed.length <= maxChars) return trimmed;
 
   const lines = trimmed.split('\n');
-  const needles = [...quotedPhrases, ...terms].filter((n) => n.length >= 2);
+  const needles = [...quotedPhrases, ...terms]
+    .map((n) => foldDiacritics(n.toLowerCase()))
+    .filter((n) => n.length >= 2);
   if (needles.length === 0) {
     return `${trimmed.slice(0, maxChars).trimEnd()}…`;
   }
 
   const matchingLineIndices: number[] = [];
   for (let i = 0; i < lines.length; i++) {
-    const lowerLine = lines[i].toLowerCase();
+    const lowerLine = foldDiacritics(lines[i].toLowerCase());
     if (needles.some((needle) => lowerLine.includes(needle))) {
       matchingLineIndices.push(i);
     }
@@ -367,7 +429,7 @@ export function rankCorpusChunks(params: {
     tokenBudget: rawBudget,
     maxChunksPerDoc = 12,
   } = params;
-  const tokenBudget = clampCorpusTokenBudget(rawBudget);
+  const tokenBudget = clampToolTokenBudget(rawBudget);
   const docsById = new Map<string, MatterDocument>(docs.map((d) => [d.id, d]));
 
   if (chunks.length === 0) {
@@ -384,21 +446,48 @@ export function rankCorpusChunks(params: {
   }
 
   const { quotedPhrases, significantTerms } = extractQueryTerms(query);
-  const normalizedQuery = query.trim().toLowerCase();
+  const normalizedQuery = foldDiacritics(query.trim().toLowerCase()).replace(/\s+/g, ' ');
+  const normalizedPhrases = quotedPhrases.map((p) =>
+    foldDiacritics(p).replace(/\s+/g, ' ')
+  );
   const N = chunks.length;
   const totalTokens = chunks.reduce((sum, c) => sum + Math.max(1, c.tokenCount), 0);
   const avgDocLen = Math.max(1, totalTokens / N);
+
+  // Pre-compute term variants for plural/singular recall
+  const termVariantsMap = new Map<string, string[]>();
+  for (const term of significantTerms) {
+    termVariantsMap.set(term, expandTermVariants(term));
+  }
+
+  const getChunkTermFreq = (chunk: DocumentChunkRecord, term: string): number => {
+    const direct = chunk.termFreq[term] || 0;
+    if (direct > 0) return direct;
+    const variants = termVariantsMap.get(term) || [];
+    let total = 0;
+    for (const v of variants) {
+      total += chunk.termFreq[v] || 0;
+    }
+    return total;
+  };
 
   // Compute document frequency (chunk frequency) for each query term
   const dfMap = new Map<string, number>();
   for (const term of significantTerms) {
     let df = 0;
     for (const c of chunks) {
-      if ((c.termFreq[term] || 0) > 0) {
+      if (getChunkTermFreq(c, term) > 0) {
         df++;
       }
     }
     dfMap.set(term, df);
+  }
+
+  // Pre-tokenize document metadata so short query terms never trigger substring false positives
+  const docMetaTokens = new Map<string, Set<string>>();
+  for (const doc of docs) {
+    const metaText = `${doc.title} ${doc.fileName} ${doc.relativePath || ''} ${doc.exhibitGroup || ''} ${doc.batesRange}`;
+    docMetaTokens.set(doc.id, new Set(tokenizeForSearch(metaText)));
   }
 
   const k1 = 1.5;
@@ -412,11 +501,20 @@ export function rankCorpusChunks(params: {
     let score = 0;
     const matchedTerms: string[] = [];
     const dl = Math.max(1, chunk.tokenCount);
-    const metaLower = `${doc.title} ${doc.fileName} ${doc.relativePath || ''} ${doc.exhibitGroup || ''} ${doc.batesRange} ${chunk.batesLabel || ''} ${chunk.sectionTitle || ''}`.toLowerCase();
+    const baseMetaSet = docMetaTokens.get(doc.id);
+    const chunkMetaSet =
+      chunk.batesLabel || chunk.sectionTitle
+        ? new Set(
+            tokenizeForSearch(`${chunk.batesLabel || ''} ${chunk.sectionTitle || ''}`)
+          )
+        : null;
 
     for (const term of significantTerms) {
-      const tf = chunk.termFreq[term] || 0;
-      const inMeta = metaLower.includes(term);
+      const tf = getChunkTermFreq(chunk, term);
+      const variants = termVariantsMap.get(term) || [term];
+      const inMeta = variants.some(
+        (v) => baseMetaSet?.has(v) || chunkMetaSet?.has(v)
+      );
       if (tf > 0) {
         const df = dfMap.get(term) || 1;
         const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
@@ -430,20 +528,24 @@ export function rankCorpusChunks(params: {
     }
 
     if (significantTerms.length > 0 && score > 0) {
-      const chunkLower = chunk.text.toLowerCase();
+      const chunkNorm = foldDiacritics(chunk.text.toLowerCase()).replace(/\s+/g, ' ');
       // Coverage bonus for matching a higher fraction of distinct query terms
       const coverage = matchedTerms.length / significantTerms.length;
       score *= 1 + coverage * 0.65;
 
-      // Boost exact quoted phrases
-      for (const phrase of quotedPhrases) {
-        if (chunkLower.includes(phrase)) {
+      // Boost exact quoted phrases (normalized for PDF line breaks / whitespace)
+      for (const phrase of normalizedPhrases) {
+        if (chunkNorm.includes(phrase)) {
           score += 6.0;
         }
       }
 
       // Boost verbatim multi-word query phrase
-      if (normalizedQuery.length >= 6 && normalizedQuery.includes(' ') && chunkLower.includes(normalizedQuery)) {
+      if (
+        normalizedQuery.length >= 6 &&
+        normalizedQuery.includes(' ') &&
+        chunkNorm.includes(normalizedQuery)
+      ) {
         score += 4.0;
       }
 
@@ -459,7 +561,12 @@ export function rankCorpusChunks(params: {
         doc,
         score,
         matchedTerms,
-        excerpt: extractContextSnippet(chunk.text, matchedTerms, quotedPhrases, 1400),
+        excerpt: extractContextSnippet(
+          chunk.text,
+          matchedTerms.flatMap((t) => termVariantsMap.get(t) || [t]),
+          quotedPhrases,
+          1400
+        ),
       });
     }
   }
@@ -495,27 +602,29 @@ export function rankCorpusChunks(params: {
     }
   }
 
-  // Pack ranked excerpts strictly within tokenBudget (reserving small header margin)
-  const headerOverheadTokens = 120;
-  const effectiveBudget = Math.max(400, tokenBudget - headerOverheadTokens);
+  // Pack ranked excerpts strictly within tokenBudget.
+  // When multiple documents match, pass 1 enforces per-doc diversity (`maxChunksPerDoc`)
+  // and pass 2 fills any remaining budget with deferred hits so single-PDF or sparse-multi-doc
+  // productions NEVER silently drop matches while budget remains.
+  const distinctCandidateDocs = new Set(candidates.map((h) => h.doc.id)).size;
+  const applyDiversityCap = distinctCandidateDocs > 1 && candidates.length > maxChunksPerDoc;
+  const summaryOverheadTokens = 90;
+  const effectiveBudget = Math.max(120, tokenBudget - summaryOverheadTokens);
+
   const selectedHits: ScoredChunkHit[] = [];
   const formattedBlocks: string[] = [];
   const perDocCounts = new Map<string, number>();
+  const deferredForPass2: ScoredChunkHit[] = [];
   let usedTokens = 0;
   let truncatedByBudget = false;
 
-  for (const hit of candidates) {
-    const docCount = perDocCounts.get(hit.doc.id) || 0;
-    if (docCount >= maxChunksPerDoc && candidates.length > maxChunksPerDoc) {
-      continue;
-    }
-
+  const tryAddHit = (hit: ScoredChunkHit): boolean => {
     const block = formatChunkHitBlock(hit);
-    const blockTokens = estimateTokens(block) + 4;
+    const sepTokens = formattedBlocks.length > 0 ? 3 : 0; // "\n\n---\n\n"
+    const blockTokens = estimateTokens(block) + sepTokens;
     if (usedTokens + blockTokens > effectiveBudget) {
-      // If we haven't added a single chunk yet, trim the top hit to fit budget
       if (selectedHits.length === 0) {
-        const maxChars = Math.max(200, (effectiveBudget - 40) * 4);
+        const maxChars = Math.max(120, (effectiveBudget - 40) * 4);
         const trimmedHit: ScoredChunkHit = {
           ...hit,
           excerpt: `${hit.excerpt.slice(0, maxChars).trimEnd()}…`,
@@ -526,30 +635,64 @@ export function rankCorpusChunks(params: {
         usedTokens += estimateTokens(trimmedBlock);
       }
       truncatedByBudget = true;
-      break;
+      return false;
     }
-
     selectedHits.push(hit);
     formattedBlocks.push(block);
-    perDocCounts.set(hit.doc.id, docCount + 1);
+    perDocCounts.set(hit.doc.id, (perDocCounts.get(hit.doc.id) || 0) + 1);
     usedTokens += blockTokens;
+    return true;
+  };
+
+  for (const hit of candidates) {
+    if (applyDiversityCap) {
+      const docCount = perDocCounts.get(hit.doc.id) || 0;
+      if (docCount >= maxChunksPerDoc) {
+        deferredForPass2.push(hit);
+        continue;
+      }
+    }
+    if (!tryAddHit(hit)) {
+      break;
+    }
+  }
+
+  if (!truncatedByBudget && deferredForPass2.length > 0) {
+    for (const hit of deferredForPass2) {
+      if (!tryAddHit(hit)) {
+        break;
+      }
+    }
   }
 
   const matchedDocumentIds = Array.from(new Set(selectedHits.map((h) => h.doc.id)));
-  const summaryLine = `RETRIEVAL SUMMARY: Showing ${selectedHits.length} top-ranked excerpt(s) from ${matchedDocumentIds.length} document(s) out of ${candidates.length} matching chunk(s) (${chunks.length} total indexed chunks) within ${tokenBudget.toLocaleString()}-token budget (~${usedTokens.toLocaleString()} tokens used)${
-    truncatedByBudget ? ' [budget cap applied — use read_document_pages or Search Matter Record for additional pages]' : ''
-  }.`;
-
-  const formattedOutput =
-    formattedBlocks.length > 0
-      ? `${summaryLine}\n\n${formattedBlocks.join('\n\n---\n\n')}`
+  const buildOutput = (hitsCount: number, blocks: string[], truncated: boolean): string => {
+    const summaryLine = `RETRIEVAL SUMMARY: Showing ${hitsCount} top-ranked excerpt(s) from ${matchedDocumentIds.length} document(s) out of ${candidates.length} matching chunk(s) (${chunks.length} total indexed chunks) within ${tokenBudget.toLocaleString()}-token budget${
+      truncated
+        ? ' [budget cap applied — use read_document_pages or Search Matter Record for additional pages]'
+        : ''
+    }.`;
+    return blocks.length > 0
+      ? `${summaryLine}\n\n${blocks.join('\n\n---\n\n')}`
       : summaryLine;
+  };
+
+  let formattedOutput = buildOutput(selectedHits.length, formattedBlocks, truncatedByBudget);
+  // Strict final budget guard (ensures summary + separators never push estimateTokens over tokenBudget)
+  while (formattedBlocks.length > 1 && estimateTokens(formattedOutput) > tokenBudget) {
+    formattedBlocks.pop();
+    selectedHits.pop();
+    truncatedByBudget = true;
+    formattedOutput = buildOutput(selectedHits.length, formattedBlocks, truncatedByBudget);
+  }
+
+  const finalMatchedDocIds = Array.from(new Set(selectedHits.map((h) => h.doc.id)));
 
   return {
     hits: selectedHits,
     totalMatchingChunks: scored.length,
     totalCorpusChunks: chunks.length,
-    matchedDocumentIds,
+    matchedDocumentIds: finalMatchedDocIds,
     estimatedTokens: estimateTokens(formattedOutput),
     tokenBudget,
     truncatedByBudget,
@@ -569,36 +712,94 @@ export function searchMatterRecordExhaustive(params: {
   tokenBudget?: number;
 }): ExhaustiveSearchResult {
   const { query, chunks, docs, tokenBudget: rawBudget } = params;
-  const tokenBudget = clampCorpusTokenBudget(rawBudget);
+  const tokenBudget = clampToolTokenBudget(rawBudget);
   const docsById = new Map<string, MatterDocument>(docs.map((d) => [d.id, d]));
 
   const { quotedPhrases, significantTerms } = extractQueryTerms(query);
   const cleanedPhrase = query
     .replace(
-      /^(?:search\s+(?:the\s+)?(?:matter\s+)?(?:record|corpus|discovery|files|documents)\s+(?:for|about)\s+|find\s+(?:every|all)\s+(?:occurrences?|mentions?|references?|instances?)\s+(?:of|to)\s+|list\s+(?:every|all)\s+(?:occurrences?|mentions?|references?|instances?)\s+(?:of|to)\s+)/i,
+      /^(?:search\s+(?:the\s+)?(?:matter\s+)?(?:record|corpus|discovery|production|files|documents)\s+(?:for|about)\s+|find\s+(?:every|all)\s+(?:occurrences?|mentions?|references?|instances?)\s+(?:of|to)\s+|list\s+(?:every|all)\s+(?:occurrences?|mentions?|references?|instances?)\s+(?:of|to)\s+)/i,
+      ''
+    )
+    .replace(
+      /\s+(?:across|in|throughout|within)\s+(?:the\s+)?(?:entire\s+|whole\s+|full\s+|all\s+)?(?:matter\s+)?(?:medical\s+|bank\s+|financial\s+|police\s+|discovery\s+)?(?:record|records|corpus|discovery|production|productions|exhibits?|files?|documents?|case|pages?)\b.*$/i,
       ''
     )
     .replace(/[?.!]+$/, '')
     .trim();
-  const effectivePhrases =
-    quotedPhrases.length > 0
-      ? quotedPhrases
-      : cleanedPhrase.length >= 3 && cleanedPhrase.includes(' ')
-      ? [cleanedPhrase.toLowerCase()]
-      : [];
-  const effectiveTerms =
-    significantTerms.length > 0
-      ? significantTerms
-      : tokenizeForSearch(cleanedPhrase);
 
-  const matchChunk = (chunk: DocumentChunkRecord, mode: 'phrase' | 'all_terms' | 'any_term'): {
+  const normalizedQuotedPhrases = quotedPhrases.map((p) =>
+    foldDiacritics(p.toLowerCase()).replace(/\s+/g, ' ').trim()
+  );
+  const normalizedCleanedPhrase = foldDiacritics(cleanedPhrase.toLowerCase())
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const cleanedTokens = Array.from(new Set(tokenizeForSearch(cleanedPhrase))).filter(
+    (t) => !STOP_WORDS.has(t)
+  );
+  const nonFramingCleaned = cleanedTokens.filter((t) => !CORPUS_FRAMING_WORDS.has(t));
+  const nonFramingAll = significantTerms.filter((t) => !CORPUS_FRAMING_WORDS.has(t));
+
+  const effectiveTerms =
+    nonFramingCleaned.length > 0
+      ? nonFramingCleaned
+      : cleanedTokens.length > 0
+      ? cleanedTokens
+      : nonFramingAll.length > 0
+      ? nonFramingAll
+      : significantTerms;
+
+  // Build normalized phrase patterns (explicit quotes take priority; otherwise use concise cleaned phrase)
+  const effectivePhrases =
+    normalizedQuotedPhrases.length > 0
+      ? normalizedQuotedPhrases
+      : normalizedCleanedPhrase.length >= 3 &&
+        normalizedCleanedPhrase.includes(' ') &&
+        effectiveTerms.length <= 4
+      ? [normalizedCleanedPhrase]
+      : [];
+
+  // Allow simple plural/singular variants on phrases (e.g. "bank statements" <-> "bank statement")
+  const phraseMatchVariants = effectivePhrases.map((phrase) => {
+    const words = phrase.split(' ');
+    const lastWord = words[words.length - 1];
+    const lastVariants = expandTermVariants(lastWord);
+    const prefix = words.slice(0, -1).join(' ');
+    return lastVariants.map((lv) => (prefix ? `${prefix} ${lv}` : lv));
+  });
+
+  const termVariantsList = effectiveTerms.map((t) => ({
+    term: t,
+    variants: expandTermVariants(t),
+  }));
+
+  const chunkMatchesTerm = (
+    chunk: DocumentChunkRecord,
+    normalizedChunkText: string,
+    variants: string[]
+  ): boolean =>
+    variants.some(
+      (v) => (chunk.termFreq[v] || 0) > 0 || normalizedChunkText.includes(v)
+    );
+
+  const matchChunk = (
+    chunk: DocumentChunkRecord,
+    mode: 'phrase' | 'all_terms' | 'any_term'
+  ): {
     matched: boolean;
     matchedTerms: string[];
     score: number;
   } => {
-    const lower = chunk.text.toLowerCase();
-    if (mode === 'phrase' && effectivePhrases.length > 0) {
-      const phraseHits = effectivePhrases.filter((p) => lower.includes(p));
+    const normalizedText = foldDiacritics(chunk.text.toLowerCase()).replace(/\s+/g, ' ');
+    if (mode === 'phrase' && phraseMatchVariants.length > 0) {
+      const phraseHits: string[] = [];
+      for (let i = 0; i < phraseMatchVariants.length; i++) {
+        const hitVariant = phraseMatchVariants[i].find((v) => normalizedText.includes(v));
+        if (hitVariant) {
+          phraseHits.push(hitVariant);
+        }
+      }
       if (phraseHits.length > 0) {
         return {
           matched: true,
@@ -609,30 +810,35 @@ export function searchMatterRecordExhaustive(params: {
       return { matched: false, matchedTerms: [], score: 0 };
     }
 
-    if (effectiveTerms.length === 0) {
+    if (termVariantsList.length === 0) {
       return { matched: false, matchedTerms: [], score: 0 };
     }
 
-    const foundTerms = effectiveTerms.filter(
-      (t) => (chunk.termFreq[t] || 0) > 0 || lower.includes(t)
-    );
+    const foundTerms: string[] = [];
+    let tfSum = 0;
+    for (const item of termVariantsList) {
+      if (chunkMatchesTerm(chunk, normalizedText, item.variants)) {
+        foundTerms.push(item.term);
+        tfSum += item.variants.reduce((s, v) => s + (chunk.termFreq[v] || 0), 0) || 1;
+      }
+    }
+
     if (mode === 'all_terms') {
-      if (foundTerms.length === effectiveTerms.length) {
-        const tfSum = foundTerms.reduce((s, t) => s + (chunk.termFreq[t] || 1), 0);
+      if (foundTerms.length === termVariantsList.length) {
         return { matched: true, matchedTerms: foundTerms, score: 5 + tfSum };
       }
       return { matched: false, matchedTerms: [], score: 0 };
     }
 
     // any_term fallback (require at least 50% of terms if >= 3 terms)
-    const minRequired = effectiveTerms.length >= 3 ? Math.ceil(effectiveTerms.length * 0.5) : 1;
+    const minRequired =
+      termVariantsList.length >= 3 ? Math.ceil(termVariantsList.length * 0.5) : 1;
     if (foundTerms.length >= minRequired) {
       return { matched: true, matchedTerms: foundTerms, score: foundTerms.length };
     }
     return { matched: false, matchedTerms: [], score: 0 };
   };
 
-  let allHits: ScoredChunkHit[] = [];
   const runPass = (mode: 'phrase' | 'all_terms' | 'any_term') => {
     const results: ScoredChunkHit[] = [];
     for (const chunk of chunks) {
@@ -640,26 +846,39 @@ export function searchMatterRecordExhaustive(params: {
       if (!doc) continue;
       const m = matchChunk(chunk, mode);
       if (m.matched) {
+        const snippetTerms = m.matchedTerms.flatMap((t) => expandTermVariants(t));
         results.push({
           chunk,
           doc,
           score: m.score,
           matchedTerms: m.matchedTerms,
-          excerpt: extractContextSnippet(chunk.text, m.matchedTerms, effectivePhrases, 550),
+          excerpt: extractContextSnippet(chunk.text, snippetTerms, effectivePhrases, 1200),
         });
       }
     }
     return results;
   };
 
-  if (effectivePhrases.length > 0) {
+  let allHits: ScoredChunkHit[] = [];
+  if (normalizedQuotedPhrases.length > 0) {
+    // Explicit quoted phrase(s): exact phrase match (with plural & line-break normalization)
     allHits = runPass('phrase');
-  }
-  if (allHits.length === 0 && effectiveTerms.length > 0) {
-    allHits = runPass('all_terms');
-  }
-  if (allHits.length === 0 && effectiveTerms.length > 1) {
-    allHits = runPass('any_term');
+    if (allHits.length === 0 && effectiveTerms.length > 0) {
+      allHits = runPass('all_terms');
+    }
+  } else {
+    // Unquoted query: merge phrase + all_terms so wording variations never miss hits
+    const phraseHits = effectivePhrases.length > 0 ? runPass('phrase') : [];
+    const allTermHits = effectiveTerms.length > 0 ? runPass('all_terms') : [];
+    if (phraseHits.length > 0 || allTermHits.length > 0) {
+      const byChunkId = new Map<string, ScoredChunkHit>();
+      for (const h of allTermHits) byChunkId.set(h.chunk.id, h);
+      for (const h of phraseHits) byChunkId.set(h.chunk.id, h); // prefer phrase score/excerpt
+      allHits = Array.from(byChunkId.values());
+    }
+    if (allHits.length === 0 && effectiveTerms.length > 1) {
+      allHits = runPass('any_term');
+    }
   }
 
   // Deterministic document + page + chunk order so practitioners can audit sequentially
@@ -737,8 +956,8 @@ export function extractExplicitPageRequests(
   const requests: ExplicitPageReadRequest[] = [];
   const seen = new Set<string>();
 
-  // 1. Explicit Bates stamps (e.g., STATE-0042, EX-0010, MED-0005)
-  const batesRegex = /\b([A-Z]{2,12}(?:-[A-Z]{2,8})?-\d{2,7})\b/g;
+  // 1. Explicit Bates stamps (supports multi-segment & case-insensitive e.g., STATE-0042, VT-DEF-BWC-0009, fin-0007)
+  const batesRegex = /\b([A-Za-z]{2,12}(?:-[A-Za-z0-9]{1,8}){0,3}-\d{2,7})\b/g;
   let m: RegExpExecArray | null;
   while ((m = batesRegex.exec(prompt)) !== null) {
     const label = m[1].toUpperCase();
@@ -762,23 +981,41 @@ export function extractExplicitPageRequests(
     }
   }
 
-  // 2. Explicit page numbers / ranges (e.g., "page 42", "pp. 10-12", "pages 5 to 7")
-  const pageRegex = /\b(?:pages?|pp?\.?)\s*(\d{1,5})(?:\s*(?:[-–—]|to)\s*(\d{1,5}))?\b/gi;
-  while ((m = pageRegex.exec(prompt)) !== null) {
+  // 2. Explicit page numbers / ranges (e.g., "page 42", "pp. 10-12", "pages 5 to 7", "p. 14")
+  // Excludes court rule & reporter citations like "Fed. R. Civ. P. 12", "Vt. R. Crim. P. 41", "P.3d", "P. 2d".
+  const sanitizedForPages = prompt
+    .replace(
+      /\b(?:Fed|Vt|U\.S|Mass|Cal|Tex|Fla|Ill|Ohio|Pa|N\.Y|Del|Tenn)\.\s*R\.\s*(?:Civ|Crim|Evid|App|Bankr|Prob|Fam|Super|Dist|Mun)\.\s*P\.\s*\d+[a-z0-9().-]*/gi,
+      ' '
+    )
+    .replace(
+      /\bR\.\s*(?:Civ|Crim|Evid|App|Bankr|Prob|Fam)\.\s*P\.\s*\d+[a-z0-9().-]*/gi,
+      ' '
+    )
+    .replace(/\bP\.\s*(?:2d|3d|4th)\b/g, ' ');
+
+  const pageRegex = /\b(?:pages?|pp\.?|p\.)\s*(\d{1,5})(?:\s*(?:[-–—]|to)\s*(\d{1,5}))?\b/gi;
+  const promptLower = prompt.toLowerCase();
+  const explicitDocMatch = docs.find(
+    (d) =>
+      (d.title && promptLower.includes(d.title.toLowerCase())) ||
+      promptLower.includes(d.fileName.toLowerCase()) ||
+      promptLower.includes(d.fileName.replace(/\.[^.]+$/, '').toLowerCase())
+  );
+
+  while ((m = pageRegex.exec(sanitizedForPages)) !== null) {
     const start = parseInt(m[1], 10);
     const end = m[2] ? parseInt(m[2], 10) : start;
     if (!Number.isFinite(start) || start < 1) continue;
     const clampedEnd = Math.min(Math.max(start, end), start + 10);
 
-    // Match against a doc named in prompt, or any doc having that page number
-    const promptLower = prompt.toLowerCase();
+    // Match against a doc explicitly named in the prompt, or unambiguously if only one exhibit has that page
+    const eligibleDocs = docs.filter(
+      (d) => d.extractionStatus !== 'scanned_no_text' && d.pageCount >= start
+    );
     const matchedDoc =
-      docs.find(
-        (d) =>
-          (d.title && promptLower.includes(d.title.toLowerCase())) ||
-          promptLower.includes(d.fileName.toLowerCase()) ||
-          promptLower.includes(d.fileName.replace(/\.[^.]+$/, '').toLowerCase())
-      ) ?? docs.find((d) => d.pageCount >= start);
+      explicitDocMatch ??
+      (eligibleDocs.length === 1 ? eligibleDocs[0] : undefined);
 
     if (matchedDoc) {
       const key = `${matchedDoc.id}:p:${start}-${clampedEnd}`;

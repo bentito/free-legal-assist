@@ -7,7 +7,7 @@ import {
 import { CitationVerifier } from './CitationVerifier';
 import {
   chunkDocumentPages,
-  clampCorpusTokenBudget,
+  clampToolTokenBudget,
   estimateTokens,
   rankCorpusChunks,
   searchMatterRecordExhaustive,
@@ -68,8 +68,9 @@ export class LegalToolExecutor {
           const query = String(args.query || '').trim();
           const exhaustive = Boolean(args.exhaustive);
           const configuredBudget = this.db.getPrivacyRoutingSettings().corpusTokenBudget;
-          const tokenBudget = clampCorpusTokenBudget(
-            typeof args.tokenBudget === 'number' ? args.tokenBudget : configuredBudget
+          const tokenBudget = clampToolTokenBudget(
+            typeof args.tokenBudget === 'number' ? args.tokenBudget : undefined,
+            configuredBudget
           );
           const docs = this.db.listDocuments(matterId);
           let chunks = this.db.listDocumentChunksForMatter(matterId);
@@ -188,8 +189,9 @@ export class LegalToolExecutor {
             } else {
               const pagesToShow = hasExplicitFilter ? filteredPages : allPages;
               const configuredBudget = this.db.getPrivacyRoutingSettings().corpusTokenBudget;
-              const readBudget = clampCorpusTokenBudget(
-                typeof args.tokenBudget === 'number' ? args.tokenBudget : configuredBudget
+              const readBudget = clampToolTokenBudget(
+                typeof args.tokenBudget === 'number' ? args.tokenBudget : undefined,
+                configuredBudget
               );
               let formattedPages: string;
               let shownCount = 0;

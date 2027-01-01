@@ -63,6 +63,7 @@ export class LegalAgentLoop {
   }): Promise<{
     toolCalls: ToolCallRecord[];
     toolContextStr: string;
+    manifestText: string;
     isVermontCriminal: boolean;
     isExhaustiveMode: boolean;
     exhaustiveResult?: ExhaustiveSearchResult;
@@ -166,11 +167,39 @@ export class LegalAgentLoop {
       });
 
       // Step 3: Multi-step read_document_pages follow-up for explicit page / Bates references
+      // or automatic full-page expansion when a top search excerpt was clipped
       let remainingPageBudget = Math.max(
         0,
         remainingAfterManifest - estimateTokens(searchCall.rawOutput)
       );
-      for (const req of explicitPageRequests) {
+      const followUpRequests = [...explicitPageRequests];
+      if (
+        followUpRequests.length === 0 &&
+        remainingPageBudget >= 1000 &&
+        searchCall.rawOutput.includes('…')
+      ) {
+        const topDocMatch = searchCall.rawOutput.match(
+          /### DOCUMENT:\s*[^\n]+\(([^)\n]+)\)\n[^\n]*Page\s+(\d+)\s+of\s+\d+/
+        );
+        if (topDocMatch) {
+          const topDocPath = topDocMatch[1].trim();
+          const topPageNum = parseInt(topDocMatch[2], 10);
+          const matchedDoc = docs.find(
+            (d) =>
+              d.relativePath === topDocPath ||
+              d.fileName === topDocPath
+          );
+          if (matchedDoc && Number.isFinite(topPageNum) && topPageNum >= 1) {
+            followUpRequests.push({
+              documentId: matchedDoc.id,
+              pageStart: topPageNum,
+              pageEnd: topPageNum,
+            });
+          }
+        }
+      }
+
+      for (const req of followUpRequests) {
         if (remainingPageBudget < 350) break;
         const pageCall = await this.toolExecutor.executeTool(
           matterId,
@@ -221,6 +250,7 @@ export class LegalAgentLoop {
     return {
       toolCalls,
       toolContextStr,
+      manifestText,
       isVermontCriminal,
       isExhaustiveMode,
       exhaustiveResult,
@@ -437,7 +467,12 @@ export class LegalAgentLoop {
     assembled.primarySystemPrompt = `${assembled.primarySystemPrompt}${issueScopeHeader}`;
 
     const docs = this.db.listDocuments(matterId);
-    const { toolContextStr } = await this.retrieveTurnContext({
+    const {
+      toolContextStr,
+      manifestText,
+      isExhaustiveMode,
+      exhaustiveResult,
+    } = await this.retrieveTurnContext({
       matter,
       docs,
       userPrompt,
@@ -445,10 +480,22 @@ export class LegalAgentLoop {
       searchMatterRecord,
     });
 
+    // In multi-batch exhaustive mode, audit & preview ALL batches that will be sent to cloud models
+    const preDispatchCorpus =
+      isExhaustiveMode && exhaustiveResult && exhaustiveResult.batches.length > 1
+        ? [
+            `[TOOL list_matter_documents]:\n${manifestText}`,
+            ...exhaustiveResult.batches.map(
+              (batch, idx) =>
+                `[EXHAUSTIVE RECORD SEARCH — BATCH ${idx + 1} OF ${exhaustiveResult.batches.length}]:\n${batch}`
+            ),
+          ].join('\n\n')
+        : toolContextStr;
+
     const routingResult = await this.privacyRouter.evaluateAndScrub({
       matter,
       userPrompt,
-      corpusExcerpts: toolContextStr,
+      corpusExcerpts: preDispatchCorpus,
       systemPrompts: assembled,
       documentFilenames: docs.map((d) => d.fileName),
       extraConfidentialEntities,
@@ -641,75 +688,213 @@ export class LegalAgentLoop {
 
     if (hasLivePrimary) {
       try {
-        if (isExhaustiveMode && exhaustiveResult && exhaustiveResult.batches.length > 1) {
-          // Map-reduce across every token-budgeted batch so 1,000+ page productions never miss hits or overflow context
-          const batchSummaries: string[] = [];
-          const allowlist = vault.getAllowlistSet();
+        if (isExhaustiveMode && exhaustiveResult) {
+          const scannedDocs = docs.filter(
+            (d) => d.extractionStatus === 'scanned_no_text'
+          );
+          const scannedNotice =
+            scannedDocs.length > 0
+              ? `\n\n> **Scanned PDF Notice:** ${scannedDocs.length} exhibit(s) have no embedded text layer and were not searched (${scannedDocs
+                  .map((d) => `${d.title} [${d.batesRange}]`)
+                  .join(', ')}). Use **Extract Text** in the Exhibits pane to make them searchable.`
+              : '';
 
-          for (let bIdx = 0; bIdx < exhaustiveResult.batches.length; bIdx++) {
-            const rawBatch = exhaustiveResult.batches[bIdx];
-            emit({
-              phase: 'drafting_primary',
-              statusText: `Scanning Matter Record batch ${bIdx + 1} of ${exhaustiveResult.batches.length} (${effectivePrimaryModel})...`,
-              detailText: `Map-reduce pass over ${exhaustiveResult.totalMatchingChunks} matching passages`,
-            });
-
-            const batchEntities = await this.privacyRouter
-              .getPiiClassifier()
-              .extractContextualEntities(rawBatch, { allowlist });
-            if (batchEntities.length > 0) {
-              vault.registerMatterRoster(matter, batchEntities);
-            }
-            const scrubbedBatch = vault.scrub(rawBatch).scrubbedText;
-            const mapPayload = [
-              `EXHAUSTIVE RECORD SEARCH — BATCH ${bIdx + 1} OF ${exhaustiveResult.batches.length}:`,
-              scrubbedBatch,
-              `ATTORNEY QUERY:\n${scrubbedPrompt}`,
-              `List EVERY matching fact, document title, Bates stamp, page number, and key quote from this batch. Do not omit any hit.`,
-            ].join('\n\n');
-            vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, mapPayload]);
-
-            const mapRes = await this.llmClient.generateText({
-              provider: effectivePrimaryProvider,
-              model: effectivePrimaryModel,
-              systemPrompt: scrubbedAssembled.primarySystemPrompt,
-              userPrompt: mapPayload,
-            });
-            if (mapRes.text && mapRes.text.trim()) {
-              batchSummaries.push(
-                `### Batch ${bIdx + 1}/${exhaustiveResult.batches.length}\n${mapRes.text.trim()}`
-              );
-            }
-          }
-
-          if (batchSummaries.length > 0) {
-            const combinedNotes = batchSummaries.join('\n\n');
-            const safeCombinedNotes = vault.scrub(
-              combinedNotes.slice(0, corpusTokenBudget * 4)
-            ).scrubbedText;
-            const reducePayload = [
-              `CONSOLIDATED EXHAUSTIVE RECORD SEARCH FINDINGS (${exhaustiveResult.totalMatchingChunks} total matching passages across ${exhaustiveResult.totalMatchingDocuments} documents):`,
-              safeCombinedNotes,
-              `ATTORNEY QUERY:\n${scrubbedPrompt}`,
-              `Synthesize all findings into one complete, deduplicated, page- and Bates-anchored report preserving every occurrence found across all batches.`,
-            ].join('\n\n');
-            vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, reducePayload]);
-            const reduceRes = await this.llmClient.generateText({
-              provider: effectivePrimaryProvider,
-              model: effectivePrimaryModel,
-              systemPrompt: scrubbedAssembled.primarySystemPrompt,
-              userPrompt: reducePayload,
-            });
-            candidateDraft =
-              reduceRes.text && reduceRes.text.trim().length > 0
-                ? reduceRes.text.trim()
-                : combinedNotes;
-          } else {
+          if (exhaustiveResult.allHits.length === 0) {
             candidateDraft = this.buildDeterministicExhaustiveReport(
               userPrompt,
               exhaustiveResult,
               docs
             );
+          } else if (exhaustiveResult.batches.length === 1) {
+            const singlePayload = [
+              `EXHAUSTIVE MATTER RECORD SEARCH (${exhaustiveResult.totalMatchingChunks} matching passage(s) across ${exhaustiveResult.totalMatchingDocuments} document(s)):`,
+              scrubbedCorpus,
+              `ATTORNEY QUERY:\n${scrubbedPrompt}`,
+              `Compile one complete, deduplicated, page- and Bates-anchored report preserving EVERY matching occurrence above. Do not omit any hit.`,
+            ].join('\n\n');
+            vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, singlePayload]);
+            const liveRes = await this.llmClient.generateText({
+              provider: effectivePrimaryProvider,
+              model: effectivePrimaryModel,
+              systemPrompt: scrubbedAssembled.primarySystemPrompt,
+              userPrompt: singlePayload,
+            });
+            candidateDraft =
+              liveRes.text && liveRes.text.trim().length > 0
+                ? `${liveRes.text.trim()}${
+                    scannedNotice && !/scanned pdf notice/i.test(liveRes.text)
+                      ? scannedNotice
+                      : ''
+                  }`
+                : this.buildDeterministicExhaustiveReport(
+                    userPrompt,
+                    exhaustiveResult,
+                    docs
+                  );
+          } else {
+            // Map-reduce across every token-budgeted batch so 1,000+ page productions never miss hits or overflow context
+            const batchSummaries: string[] = [];
+            const scrubbedBatchesForAudit: string[] = [];
+            const allowlist = vault.getAllowlistSet();
+
+            for (let bIdx = 0; bIdx < exhaustiveResult.batches.length; bIdx++) {
+              const rawBatch = exhaustiveResult.batches[bIdx];
+              emit({
+                phase: 'drafting_primary',
+                statusText: `Scanning Matter Record batch ${bIdx + 1} of ${exhaustiveResult.batches.length} (${effectivePrimaryModel})...`,
+                detailText: `Map-reduce pass over ${exhaustiveResult.totalMatchingChunks} matching passages`,
+              });
+
+              const batchEntities = await this.privacyRouter
+                .getPiiClassifier()
+                .extractContextualEntities(rawBatch, { allowlist });
+              if (batchEntities.length > 0) {
+                vault.registerMatterRoster(matter, batchEntities);
+              }
+              const scrubbedBatch = vault.scrub(rawBatch).scrubbedText;
+              scrubbedBatchesForAudit.push(scrubbedBatch);
+              const mapPayload = [
+                `EXHAUSTIVE RECORD SEARCH — BATCH ${bIdx + 1} OF ${exhaustiveResult.batches.length}:`,
+                scrubbedBatch,
+                `ATTORNEY QUERY:\n${scrubbedPrompt}`,
+                `List EVERY matching fact, document title, Bates stamp, page number, and key quote from this batch. Do not omit any hit.`,
+              ].join('\n\n');
+              vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, mapPayload]);
+
+              const mapRes = await this.llmClient.generateText({
+                provider: effectivePrimaryProvider,
+                model: effectivePrimaryModel,
+                systemPrompt: scrubbedAssembled.primarySystemPrompt,
+                userPrompt: mapPayload,
+              });
+              if (mapRes.text && mapRes.text.trim()) {
+                batchSummaries.push(
+                  `### Batch ${bIdx + 1}/${exhaustiveResult.batches.length}\n${mapRes.text.trim()}`
+                );
+              }
+            }
+
+            // Persist any new pseudonyms discovered in Batches 2..N and refresh the turn's PII audit
+            this.db.saveMatterPiiVaultCipher(matter.id, vault.exportVaultEncrypted());
+            decisionLog.piiAudit = vault.buildCombinedAudit(
+              scrubbedPrompt,
+              scrubbedBatchesForAudit.join('\n\n'),
+              scrubbedAssembled.primarySystemPrompt
+            );
+
+            if (batchSummaries.length > 0) {
+              // Hierarchical token-budgeted reduce: never slice or drop later batches
+              const reduceBudgetTokens = Math.max(
+                1500,
+                Math.floor(corpusTokenBudget * 0.8)
+              );
+              let currentLevel = batchSummaries;
+              let reduceRound = 0;
+
+              while (reduceRound < 3) {
+                const joined = currentLevel.join('\n\n');
+                if (estimateTokens(joined) <= reduceBudgetTokens) {
+                  const safeJoined = vault.scrub(joined).scrubbedText;
+                  const reducePayload = [
+                    `CONSOLIDATED EXHAUSTIVE RECORD SEARCH FINDINGS (${exhaustiveResult.totalMatchingChunks} total matching passages across ${exhaustiveResult.totalMatchingDocuments} documents):`,
+                    safeJoined,
+                    `ATTORNEY QUERY:\n${scrubbedPrompt}`,
+                    `Synthesize all findings into one complete, deduplicated, page- and Bates-anchored report preserving every occurrence found across all batches.`,
+                  ].join('\n\n');
+                  vault.assertNoLeaks([
+                    scrubbedAssembled.primarySystemPrompt,
+                    reducePayload,
+                  ]);
+                  const reduceRes = await this.llmClient.generateText({
+                    provider: effectivePrimaryProvider,
+                    model: effectivePrimaryModel,
+                    systemPrompt: scrubbedAssembled.primarySystemPrompt,
+                    userPrompt: reducePayload,
+                  });
+                  candidateDraft =
+                    reduceRes.text && reduceRes.text.trim().length > 0
+                      ? reduceRes.text.trim()
+                      : joined;
+                  break;
+                }
+
+                // Partition currentLevel into groups that each fit within reduceBudgetTokens
+                const groups: string[][] = [];
+                let activeGroup: string[] = [];
+                let activeTokens = 0;
+                for (const item of currentLevel) {
+                  const itemTokens = estimateTokens(item) + 4;
+                  if (
+                    activeGroup.length > 0 &&
+                    activeTokens + itemTokens > reduceBudgetTokens
+                  ) {
+                    groups.push(activeGroup);
+                    activeGroup = [];
+                    activeTokens = 0;
+                  }
+                  activeGroup.push(item);
+                  activeTokens += itemTokens;
+                }
+                if (activeGroup.length > 0) {
+                  groups.push(activeGroup);
+                }
+
+                // Guard against non-shrinking single group
+                if (groups.length <= 1) {
+                  candidateDraft = joined;
+                  break;
+                }
+
+                reduceRound++;
+                const nextLevel: string[] = [];
+                for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+                  emit({
+                    phase: 'drafting_primary',
+                    statusText: `Consolidating Matter Record findings (round ${reduceRound}, group ${gIdx + 1} of ${groups.length})...`,
+                  });
+                  const safeGroup = vault.scrub(groups[gIdx].join('\n\n')).scrubbedText;
+                  const groupPayload = [
+                    `INTERMEDIATE EXHAUSTIVE RECORD SYNTHESIS — ROUND ${reduceRound}, GROUP ${gIdx + 1} OF ${groups.length}:`,
+                    safeGroup,
+                    `ATTORNEY QUERY:\n${scrubbedPrompt}`,
+                    `Merge and deduplicate these batch findings into concise page- and Bates-anchored entries without dropping a single matching page or Bates stamp.`,
+                  ].join('\n\n');
+                  vault.assertNoLeaks([
+                    scrubbedAssembled.primarySystemPrompt,
+                    groupPayload,
+                  ]);
+                  const groupRes = await this.llmClient.generateText({
+                    provider: effectivePrimaryProvider,
+                    model: effectivePrimaryModel,
+                    systemPrompt: scrubbedAssembled.primarySystemPrompt,
+                    userPrompt: groupPayload,
+                  });
+                  nextLevel.push(
+                    groupRes.text && groupRes.text.trim().length > 0
+                      ? groupRes.text.trim()
+                      : groups[gIdx].join('\n\n')
+                  );
+                }
+                currentLevel = nextLevel;
+                if (reduceRound >= 3) {
+                  candidateDraft = currentLevel.join('\n\n');
+                }
+              }
+
+              if (
+                scannedNotice &&
+                candidateDraft &&
+                !/scanned pdf notice/i.test(candidateDraft)
+              ) {
+                candidateDraft = `${candidateDraft}${scannedNotice}`;
+              }
+            } else {
+              candidateDraft = this.buildDeterministicExhaustiveReport(
+                userPrompt,
+                exhaustiveResult,
+                docs
+              );
+            }
           }
         } else {
           const primaryUserPayload = `MATTER RECORD EVIDENCE & MCP AUTHORITY VERIFICATION:\n${scrubbedCorpus}\n\nATTORNEY INSTRUCTION:\n${scrubbedPrompt}`;
@@ -897,9 +1082,11 @@ export class LegalAgentLoop {
       });
     }
 
-    // 5. Default Multi-LLM Adversarial Review Gate (runs for formal drafts or when review is explicitly enabled)
+    // 5. Default Multi-LLM Adversarial Review Gate (runs for formal drafts or when review is explicitly enabled;
+    // skipped for exhaustive Matter Record search indexes so critics without Batches 2..N never strip hits)
     const shouldRunReview =
       !primaryCallFailed &&
+      !isExhaustiveMode &&
       advConfig.mode !== 'direct_bypass' &&
       (!isInformational || advConfig.mode === 'multi_llm_default');
 
@@ -1321,8 +1508,10 @@ export class LegalAgentLoop {
     );
 
     // Ensure formal work product drafts always record a redline version even when critics approve in Round 1 or in direct_bypass mode
+    // (Never overwrite Work Product with an exhaustive Matter Record search index)
     if (
       !isInformational &&
+      !isExhaustiveMode &&
       candidateDraft.trim().length > 0 &&
       !toolCalls.some((tc) => tc.toolName === 'propose_document_redline')
     ) {
@@ -1344,6 +1533,7 @@ export class LegalAgentLoop {
       matterId,
       issueId: effectiveIssueId,
       role: 'assistant',
+      ...(isExhaustiveMode ? { category: 'ADVISORY' as const } : {}),
       content: candidateDraft,
       initialDraftBeforeReview: finalInitialDraft,
       primaryProvider: effectivePrimaryProvider,
