@@ -1,14 +1,24 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AdversarialConfig,
   ChronologyFact,
   DocumentCategory,
+  DocumentPageAnchor,
   DocumentVersion,
   Matter,
   MatterDocument,
   MatterIssue,
+  ParsedDocumentPage,
   ParsedDocxPreview,
+  SourceVerificationTarget,
 } from '../../shared/types';
+import {
+  computeAutoBatesRange,
+  deriveDocumentPagesFromContent,
+  findNormalizedSpanInText,
+  resolveSourcePinpoint,
+  splitChronologyCitations,
+} from '../../shared/sourceVerification';
 import { ipcBridge } from '../lib/bridge';
 import {
   AlertCircle,
@@ -17,11 +27,14 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
   Download,
   Edit3,
   FileCheck2,
+  FileSearch,
   FileText,
   FileUp,
   FolderSync,
@@ -29,11 +42,13 @@ import {
   Loader2,
   Plus,
   Scale,
+  Search,
   Settings,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Upload,
+  X,
 } from 'lucide-react';
 
 interface RightWorkspacePaneProps {
@@ -45,6 +60,9 @@ interface RightWorkspacePaneProps {
   chronologyFacts: ChronologyFact[];
   selectedDocId: string | null;
   onSelectDoc: (docId: string) => void;
+  sourceTarget?: SourceVerificationTarget | null;
+  onClearSourceTarget?: () => void;
+  onOpenSourcePinpoint?: (pinpoint: string, surroundingText?: string) => void;
   width?: number;
   onEditMatter?: (matter: Matter) => void;
   onConfigureAgents?: () => void;
@@ -56,6 +74,8 @@ interface RightWorkspacePaneProps {
     batesRange: string;
     summary: string;
     content: string;
+    pageCount?: number;
+    pages?: ParsedDocumentPage[];
   }) => Promise<void>;
   onUpdateDocument?: (payload: {
     docId: string;
@@ -185,6 +205,9 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
   chronologyFacts,
   selectedDocId,
   onSelectDoc,
+  sourceTarget = null,
+  onClearSourceTarget,
+  onOpenSourcePinpoint,
   width,
   onEditMatter,
   onConfigureAgents,
@@ -256,8 +279,7 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
   };
 
   const saveParsedDocxDirectly = async (parsed: ParsedDocxPreview) => {
-    const nextBatesNum = documents.length + 1;
-    const autoBates = `EX-${String(nextBatesNum).padStart(4, '0')}`;
+    const autoBates = computeAutoBatesRange(documents, parsed.pages);
     const category = inferCategoryFromFileName(parsed.fileName);
     await onCreateDocument({
       matterId,
@@ -267,6 +289,8 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
       batesRange: autoBates,
       summary: parsed.summary || parsed.content.slice(0, 140),
       content: parsed.content,
+      pageCount: parsed.pageCount,
+      pages: parsed.pages,
     });
     setDocxPreviewMeta(parsed);
     setDocxError(null);
@@ -350,6 +374,311 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
 
   const activeDoc =
     documents.find((d) => d.id === selectedDocId) ?? documents[0] ?? null;
+
+  // Exhibits Viewer: Page navigation, in-document search, and amber source highlighting
+  const [currentPageIndex, setCurrentPageIndex] = useState(0);
+  const [exhibitViewMode, setExhibitViewMode] = useState<'page' | 'all'>('page');
+  const [exhibitSearchQuery, setExhibitSearchQuery] = useState('');
+  const [activeSearchMatchIdx, setActiveSearchMatchIdx] = useState(0);
+  const exhibitSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const activeHighlightRef = useRef<HTMLElement | null>(null);
+
+  const activeDocPages: DocumentPageAnchor[] = useMemo(() => {
+    if (!activeDoc) return [];
+    if (activeDoc.pages && activeDoc.pages.length > 0) {
+      return activeDoc.pages;
+    }
+    return deriveDocumentPagesFromContent(activeDoc.content, {
+      batesRange: activeDoc.batesRange,
+      pageCount: activeDoc.pageCount,
+    }).map((p) => ({
+      id: `${activeDoc.id}-p${p.pageNumber}`,
+      documentId: activeDoc.id,
+      pageNumber: p.pageNumber,
+      batesLabel: p.batesLabel,
+      sectionTitle: p.sectionTitle,
+      paragraphStart: p.paragraphStart,
+      paragraphEnd: p.paragraphEnd,
+      text: p.text,
+    }));
+  }, [activeDoc]);
+
+  const activeSourceForDoc =
+    sourceTarget && activeDoc && sourceTarget.documentId === activeDoc.id
+      ? sourceTarget
+      : null;
+
+  const resolvedSourcePageIndex = useMemo(() => {
+    if (!activeSourceForDoc || activeDocPages.length === 0) return -1;
+    if (activeSourceForDoc.pageNumber !== undefined) {
+      const exactIdx = activeDocPages.findIndex(
+        (p) => p.pageNumber === activeSourceForDoc.pageNumber
+      );
+      if (exactIdx !== -1) return exactIdx;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      activeDocPages.forEach((p, idx) => {
+        const d = Math.abs(p.pageNumber - activeSourceForDoc.pageNumber!);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = idx;
+        }
+      });
+      return bestIdx;
+    }
+    if (activeSourceForDoc.batesLabel) {
+      const bIdx = activeDocPages.findIndex(
+        (p) =>
+          p.batesLabel?.toUpperCase() ===
+          activeSourceForDoc.batesLabel?.toUpperCase()
+      );
+      if (bIdx !== -1) return bIdx;
+    }
+    return 0;
+  }, [activeSourceForDoc, activeDocPages]);
+
+  // Jump to exact page, clear stale search, and open detail view when a source pinpoint chip is clicked
+  useEffect(() => {
+    if (!activeSourceForDoc || resolvedSourcePageIndex === -1) return;
+    setIsInspectorDetailOpen(true);
+    setIsEditingDoc(false);
+    setExhibitSearchQuery('');
+    setActiveSearchMatchIdx(0);
+    setCurrentPageIndex(resolvedSourcePageIndex);
+  }, [activeSourceForDoc?.nonce, activeSourceForDoc?.documentId, resolvedSourcePageIndex]);
+
+  // Reset page index & search when manually switching to another exhibit
+  useEffect(() => {
+    if (
+      activeDoc &&
+      (!sourceTarget || sourceTarget.documentId !== activeDoc.id)
+    ) {
+      setCurrentPageIndex(0);
+      setExhibitSearchQuery('');
+      setActiveSearchMatchIdx(0);
+    }
+  }, [activeDoc?.id]);
+
+  // Clamp currentPageIndex if docPages shrinks
+  const safePageIndex =
+    activeDocPages.length > 0
+      ? Math.min(Math.max(0, currentPageIndex), activeDocPages.length - 1)
+      : 0;
+  const activePage = activeDocPages[safePageIndex] ?? null;
+
+  // Compute all in-document search matches across all pages of the active exhibit
+  const exhibitSearchMatches = useMemo(() => {
+    const q = exhibitSearchQuery.trim();
+    if (!q || activeDocPages.length === 0) return [];
+    const lowerQ = q.toLowerCase();
+    const matches: Array<{
+      globalIndex: number;
+      pageIndex: number;
+      pageNumber: number;
+      start: number;
+      end: number;
+    }> = [];
+    activeDocPages.forEach((page, pageIndex) => {
+      const lowerText = page.text.toLowerCase();
+      let from = 0;
+      while (from < lowerText.length) {
+        const idx = lowerText.indexOf(lowerQ, from);
+        if (idx === -1) break;
+        matches.push({
+          globalIndex: matches.length,
+          pageIndex,
+          pageNumber: page.pageNumber,
+          start: idx,
+          end: idx + q.length,
+        });
+        from = idx + Math.max(1, q.length);
+      }
+    });
+    return matches;
+  }, [exhibitSearchQuery, activeDocPages]);
+
+  useEffect(() => {
+    if (exhibitSearchMatches.length === 0) {
+      setActiveSearchMatchIdx(0);
+      return;
+    }
+    if (exhibitViewMode === 'page') {
+      const firstOnCurrentPage = exhibitSearchMatches.find(
+        (m) => m.pageIndex === safePageIndex
+      );
+      if (firstOnCurrentPage) {
+        setActiveSearchMatchIdx(firstOnCurrentPage.globalIndex);
+      } else {
+        setActiveSearchMatchIdx(0);
+        setCurrentPageIndex(exhibitSearchMatches[0].pageIndex);
+      }
+    } else {
+      setActiveSearchMatchIdx(0);
+    }
+  }, [exhibitSearchQuery]);
+
+  const stepSearchMatch = (delta: number) => {
+    if (exhibitSearchMatches.length === 0) return;
+    const nextIdx =
+      (activeSearchMatchIdx + delta + exhibitSearchMatches.length) %
+      exhibitSearchMatches.length;
+    setActiveSearchMatchIdx(nextIdx);
+    const match = exhibitSearchMatches[nextIdx];
+    if (match && exhibitViewMode === 'page' && match.pageIndex !== safePageIndex) {
+      setCurrentPageIndex(match.pageIndex);
+    }
+  };
+
+  // Scoped Cmd/Ctrl+F shortcut to focus the active exhibit search bar
+  useEffect(() => {
+    if (activeTab !== 'corpus' || !isInspectorDetailOpen || !activeDoc || isEditingDoc) {
+      return;
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        exhibitSearchInputRef.current?.focus();
+        exhibitSearchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [activeTab, isInspectorDetailOpen, activeDoc?.id, isEditingDoc]);
+
+  // Smoothly scroll highlighted verification passage or active search match into view
+  useEffect(() => {
+    if (!activeHighlightRef.current) return;
+    const timer = setTimeout(() => {
+      activeHighlightRef.current?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'center',
+      });
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [
+    activeSourceForDoc?.nonce,
+    activeSearchMatchIdx,
+    exhibitSearchQuery,
+    safePageIndex,
+    exhibitViewMode,
+  ]);
+
+  const findVerificationSpanInText = (
+    pageText: string,
+    target: SourceVerificationTarget | null,
+    pageIndex: number
+  ): { start: number; end: number } | null => {
+    if (!target || !pageText) return null;
+    if (resolvedSourcePageIndex !== -1 && pageIndex !== resolvedSourcePageIndex) {
+      return null;
+    }
+    const candidates = [
+      target.highlightText,
+      target.quoteFidelity?.matchedExcerpt,
+      target.timestamp,
+      target.batesLabel,
+    ].filter((c): c is string => Boolean(c && c.trim().length >= 3));
+
+    for (const needle of candidates) {
+      const span = findNormalizedSpanInText(pageText, needle);
+      if (span) return span;
+    }
+    return null;
+  };
+
+  const renderHighlightedPageText = (
+    page: DocumentPageAnchor,
+    pageIndex: number
+  ): React.ReactNode => {
+    const text = page.text || '';
+    const searchQ = exhibitSearchQuery.trim();
+    const verifySpan = findVerificationSpanInText(
+      text,
+      activeSourceForDoc,
+      pageIndex
+    );
+
+    const pageSearchMatches = searchQ
+      ? exhibitSearchMatches.filter((m) => m.pageIndex === pageIndex)
+      : [];
+
+    if (!verifySpan && pageSearchMatches.length === 0) {
+      return text;
+    }
+
+    // Build non-overlapping intervals (search matches take visual focus when user is actively searching; otherwise amber verification span)
+    type HighlightInterval = {
+      start: number;
+      end: number;
+      kind: 'verify' | 'search' | 'search-active';
+    };
+    const intervals: HighlightInterval[] = [];
+
+    if (pageSearchMatches.length > 0) {
+      for (const m of pageSearchMatches) {
+        intervals.push({
+          start: m.start,
+          end: m.end,
+          kind: m.globalIndex === activeSearchMatchIdx ? 'search-active' : 'search',
+        });
+      }
+    } else if (verifySpan) {
+      intervals.push({
+        start: verifySpan.start,
+        end: verifySpan.end,
+        kind: 'verify',
+      });
+    }
+
+    intervals.sort((a, b) => a.start - b.start);
+    const nodes: React.ReactNode[] = [];
+    let cursor = 0;
+
+    intervals.forEach((iv, idx) => {
+      if (iv.start < cursor) return;
+      if (iv.start > cursor) {
+        nodes.push(
+          <React.Fragment key={`t-${idx}`}>
+            {text.slice(cursor, iv.start)}
+          </React.Fragment>
+        );
+      }
+      const slice = text.slice(iv.start, iv.end);
+      const isPrimaryFocus =
+        iv.kind === 'verify' || iv.kind === 'search-active';
+      const className =
+        iv.kind === 'verify'
+          ? 'bg-amber-400/25 text-amber-50 border-b border-amber-400/80 ring-1 ring-amber-400/35 rounded-sm px-0.5'
+          : iv.kind === 'search-active'
+          ? 'bg-amber-400/40 text-white ring-1 ring-amber-300 rounded-sm px-0.5'
+          : 'bg-sky-400/25 text-sky-100 rounded-sm px-0.5';
+
+      nodes.push(
+        <mark
+          key={`m-${idx}`}
+          ref={
+            isPrimaryFocus
+              ? (el) => {
+                  if (el) activeHighlightRef.current = el;
+                }
+              : undefined
+          }
+          className={className}
+        >
+          {slice}
+        </mark>
+      );
+      cursor = iv.end;
+    });
+
+    if (cursor < text.length) {
+      nodes.push(
+        <React.Fragment key="t-tail">{text.slice(cursor)}</React.Fragment>
+      );
+    }
+
+    return nodes;
+  };
 
   const activeVersion =
     documentVersions.find((v) => v.id === selectedVersionId) ??
@@ -1321,9 +1650,275 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
                           className="w-full p-2.5 rounded-lg bg-[#0b0b0e] border border-white/[0.08] text-xs font-mono text-zinc-200 focus:outline-none"
                         />
                       ) : (
-                        <pre className="text-[11px] font-mono text-zinc-300 whitespace-pre-wrap leading-relaxed max-h-80 overflow-y-auto">
-                          {activeDoc.content}
-                        </pre>
+                        <div className="space-y-2">
+                          {/* Verification Jump Banner & Quote Fidelity Indicator */}
+                          {activeSourceForDoc && (
+                            <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/30 space-y-1 text-[11px]">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0 text-amber-200 font-medium">
+                                  <FileSearch className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                  <span className="truncate font-mono text-[10.5px]">
+                                    {activeSourceForDoc.rawPinpoint}
+                                  </span>
+                                  {activePage && (
+                                    <span className="text-[10px] text-amber-300/80 shrink-0">
+                                      · p. {activePage.pageNumber}
+                                      {activePage.batesLabel
+                                        ? ` (${activePage.batesLabel})`
+                                        : ''}
+                                    </span>
+                                  )}
+                                </div>
+                                {onClearSourceTarget && (
+                                  <button
+                                    type="button"
+                                    onClick={onClearSourceTarget}
+                                    className="text-amber-300/70 hover:text-amber-100 cursor-pointer shrink-0"
+                                    title="Clear source highlight"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                              {activeSourceForDoc.quoteFidelity && (
+                                <div className="flex items-start gap-1.5 text-[10.5px] leading-snug">
+                                  <span
+                                    className={`px-1.5 py-0.2 rounded border font-mono text-[9.5px] shrink-0 ${
+                                      activeSourceForDoc.quoteFidelity.matchType === 'EXACT'
+                                        ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                                        : activeSourceForDoc.quoteFidelity.matchType ===
+                                            'NEAR_EXACT'
+                                        ? 'bg-sky-500/15 border-sky-500/35 text-sky-300'
+                                        : activeSourceForDoc.quoteFidelity.matchType ===
+                                            'PARAPHRASE'
+                                        ? 'bg-amber-500/20 border-amber-500/40 text-amber-200'
+                                        : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                                    }`}
+                                  >
+                                    {activeSourceForDoc.quoteFidelity.matchType === 'EXACT'
+                                      ? 'Exact Quote'
+                                      : activeSourceForDoc.quoteFidelity.matchType ===
+                                          'NEAR_EXACT'
+                                      ? `Near-Exact (${Math.round(
+                                          activeSourceForDoc.quoteFidelity.similarityScore *
+                                            100
+                                        )}%)`
+                                      : activeSourceForDoc.quoteFidelity.matchType ===
+                                          'PARAPHRASE'
+                                      ? `Paraphrase (${Math.round(
+                                          activeSourceForDoc.quoteFidelity.similarityScore *
+                                            100
+                                        )}%)`
+                                      : 'Quote Not Found'}
+                                  </span>
+                                  <span className="text-zinc-300/90">
+                                    {activeSourceForDoc.quoteFidelity.detail}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* In-Document Search Bar (Cmd/Ctrl+F scoped to active exhibit) */}
+                          <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#0b0b0e] border border-white/[0.08] focus-within:border-white/[0.18]">
+                            <Search className="w-3 h-3 text-zinc-500 shrink-0" />
+                            <input
+                              ref={exhibitSearchInputRef}
+                              type="text"
+                              value={exhibitSearchQuery}
+                              onChange={(e) => setExhibitSearchQuery(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  stepSearchMatch(e.shiftKey ? -1 : 1);
+                                } else if (e.key === 'Escape') {
+                                  setExhibitSearchQuery('');
+                                }
+                              }}
+                              placeholder="Search exhibit (⌘F / Ctrl+F)..."
+                              className="flex-1 min-w-0 bg-transparent text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none"
+                            />
+                            {exhibitSearchQuery.trim() && (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <span className="text-[10px] font-mono text-zinc-400">
+                                  {exhibitSearchMatches.length > 0
+                                    ? `${activeSearchMatchIdx + 1}/${exhibitSearchMatches.length}`
+                                    : '0/0'}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={exhibitSearchMatches.length === 0}
+                                  onClick={() => stepSearchMatch(-1)}
+                                  title="Previous match (Shift+Enter)"
+                                  className="p-0.5 rounded hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-200 disabled:opacity-30 cursor-pointer"
+                                >
+                                  <ChevronUp className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={exhibitSearchMatches.length === 0}
+                                  onClick={() => stepSearchMatch(1)}
+                                  title="Next match (Enter)"
+                                  className="p-0.5 rounded hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-200 disabled:opacity-30 cursor-pointer"
+                                >
+                                  <ChevronDown className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setExhibitSearchQuery('')}
+                                  title="Clear search"
+                                  className="p-0.5 rounded hover:bg-white/[0.08] text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Page Jump Control Bar (Page X of Y) */}
+                          <div className="flex items-center justify-between gap-2 text-[10.5px] text-zinc-400">
+                            <div className="flex items-center gap-1 min-w-0">
+                              <button
+                                type="button"
+                                disabled={safePageIndex <= 0}
+                                onClick={() => {
+                                  setExhibitViewMode('page');
+                                  setCurrentPageIndex((i) => Math.max(0, i - 1));
+                                }}
+                                title="Previous page"
+                                className="p-1 rounded bg-white/[0.04] hover:bg-white/[0.1] text-zinc-300 disabled:opacity-30 cursor-pointer"
+                              >
+                                <ChevronLeft className="w-3 h-3" />
+                              </button>
+                              <select
+                                value={safePageIndex}
+                                onChange={(e) => {
+                                  setExhibitViewMode('page');
+                                  setCurrentPageIndex(Number(e.target.value));
+                                }}
+                                aria-label="Jump to exhibit page"
+                                className="px-1.5 py-0.5 rounded bg-[#0b0b0e] border border-white/[0.08] text-[10.5px] font-mono text-zinc-200 focus:outline-none max-w-[165px]"
+                              >
+                                {activeDocPages.map((p, idx) => (
+                                  <option
+                                    key={p.id}
+                                    value={idx}
+                                    className="bg-[#121216]"
+                                  >
+                                    Page {p.pageNumber}
+                                    {p.batesLabel ? ` · ${p.batesLabel}` : ''}
+                                  </option>
+                                ))}
+                              </select>
+                              <span className="text-[10px] text-zinc-500 shrink-0">
+                                of {Math.max(activeDoc.pageCount || 1, activeDocPages.length)}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={safePageIndex >= activeDocPages.length - 1}
+                                onClick={() => {
+                                  setExhibitViewMode('page');
+                                  setCurrentPageIndex((i) =>
+                                    Math.min(activeDocPages.length - 1, i + 1)
+                                  );
+                                }}
+                                title="Next page"
+                                className="p-1 rounded bg-white/[0.04] hover:bg-white/[0.1] text-zinc-300 disabled:opacity-30 cursor-pointer"
+                              >
+                                <ChevronRight className="w-3 h-3" />
+                              </button>
+                            </div>
+
+                            {activeDocPages.length > 1 && (
+                              <div className="flex items-center bg-[#0b0b0e] p-0.5 rounded border border-white/[0.07] text-[10px] shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setExhibitViewMode('page')}
+                                  className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
+                                    exhibitViewMode === 'page'
+                                      ? 'bg-white/[0.1] text-zinc-100'
+                                      : 'text-zinc-500 hover:text-zinc-300'
+                                  }`}
+                                >
+                                  Page
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setExhibitViewMode('all')}
+                                  className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
+                                    exhibitViewMode === 'all'
+                                      ? 'bg-white/[0.1] text-zinc-100'
+                                      : 'text-zinc-500 hover:text-zinc-300'
+                                  }`}
+                                >
+                                  All ({activeDocPages.length})
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Page-Anchored Exhibit Text Body */}
+                          <div className="max-h-[420px] overflow-y-auto rounded-lg bg-[#0b0b0e] border border-white/[0.06] divide-y divide-white/[0.06]">
+                            {(exhibitViewMode === 'page' && activePage
+                              ? [{ page: activePage, pageIndex: safePageIndex }]
+                              : activeDocPages.map((page, pageIndex) => ({
+                                  page,
+                                  pageIndex,
+                                }))
+                            ).map(({ page, pageIndex }) => {
+                              const isTargetPageWithoutSpan =
+                                !exhibitSearchQuery.trim() &&
+                                activeSourceForDoc !== null &&
+                                pageIndex === resolvedSourcePageIndex &&
+                                !findVerificationSpanInText(
+                                  page.text || '',
+                                  activeSourceForDoc,
+                                  pageIndex
+                                );
+                              return (
+                              <div
+                                key={page.id}
+                                ref={
+                                  isTargetPageWithoutSpan
+                                    ? (el) => {
+                                        if (el) activeHighlightRef.current = el;
+                                      }
+                                    : undefined
+                                }
+                                className="p-2.5 space-y-1.5"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-1.5 pb-1 border-b border-white/[0.05] text-[10px] font-mono text-zinc-500">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="px-1.5 py-0.2 rounded bg-white/[0.05] text-zinc-300">
+                                      p. {page.pageNumber}
+                                    </span>
+                                    {page.batesLabel && (
+                                      <span className="px-1.5 py-0.2 rounded bg-amber-500/10 text-amber-300/90 border border-amber-500/20">
+                                        {page.batesLabel}
+                                      </span>
+                                    )}
+                                    <span>
+                                      ¶¶ {page.paragraphStart}
+                                      {page.paragraphEnd &&
+                                      page.paragraphEnd !== page.paragraphStart
+                                        ? `–${page.paragraphEnd}`
+                                        : ''}
+                                    </span>
+                                  </div>
+                                  {page.sectionTitle && (
+                                    <span className="truncate max-w-[160px] text-zinc-400 font-sans">
+                                      {page.sectionTitle}
+                                    </span>
+                                  )}
+                                </div>
+                                <pre className="text-[11px] font-mono text-zinc-300 whitespace-pre-wrap leading-relaxed break-words">
+                                  {renderHighlightedPageText(page, pageIndex)}
+                                </pre>
+                              </div>
+                              );
+                            })}
+                          </div>
+                        </div>
                       )}
                     </div>
                   )}
@@ -1435,8 +2030,46 @@ export const RightWorkspacePane: React.FC<RightWorkspacePaneProps> = ({
                         <p className="text-[11.5px] text-zinc-200 leading-relaxed">
                           {fact.eventDescription}
                         </p>
-                        <div className="text-[10.5px] font-mono text-zinc-500">
-                          {fact.sourceCitation}
+                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                          {splitChronologyCitations(fact.sourceCitation).map(
+                            (citeSegment, cIdx) => {
+                              const resolved = resolveSourcePinpoint(
+                                citeSegment,
+                                documents,
+                                fact.eventDescription
+                              );
+                              if (resolved && onOpenSourcePinpoint) {
+                                return (
+                                  <button
+                                    key={`${fact.id}-c-${cIdx}`}
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenSourcePinpoint(
+                                        citeSegment,
+                                        fact.eventDescription
+                                      )
+                                    }
+                                    title={`Jump to ${resolved.documentTitle} (p. ${resolved.pageNumber}${
+                                      resolved.batesLabel
+                                        ? ` · ${resolved.batesLabel}`
+                                        : ''
+                                    })`}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-200 text-[10.5px] font-mono cursor-pointer transition"
+                                  >
+                                    <FileSearch className="w-2.5 h-2.5 text-amber-400 shrink-0" />
+                                    <span>{citeSegment}</span>
+                                  </button>
+                                );
+                              }
+                              return (
+                                <span
+                                  key={`${fact.id}-c-${cIdx}`}
+                                  className="text-[10.5px] font-mono text-zinc-500"
+                                >
+                                  {citeSegment}
+                                </span>
+                              );
+                            })}
                         </div>
                       </div>
                     ))}

@@ -228,6 +228,53 @@ export type DocumentCategory =
   | 'STATUTE_AUTHORITY'
   | 'WORK_PRODUCT';
 
+export interface DocumentPageAnchor {
+  id: string;
+  documentId: string;
+  pageNumber: number;
+  batesLabel?: string;
+  sectionTitle?: string;
+  paragraphStart: number;
+  paragraphEnd?: number;
+  text: string;
+}
+
+export interface ParsedDocumentPage {
+  pageNumber: number;
+  batesLabel?: string;
+  sectionTitle?: string;
+  paragraphStart: number;
+  paragraphEnd: number;
+  text: string;
+}
+
+export type QuoteMatchType = 'EXACT' | 'NEAR_EXACT' | 'PARAPHRASE' | 'NOT_FOUND';
+
+export interface QuoteFidelityResult {
+  quote: string;
+  matchType: QuoteMatchType;
+  similarityScore: number;
+  documentId?: string;
+  documentTitle?: string;
+  pageNumber?: number;
+  batesLabel?: string;
+  matchedExcerpt?: string;
+  detail: string;
+}
+
+export interface SourceVerificationTarget {
+  documentId: string;
+  documentTitle?: string;
+  pageNumber?: number;
+  batesLabel?: string;
+  paragraphNumber?: number;
+  timestamp?: string;
+  highlightText?: string;
+  quoteFidelity?: QuoteFidelityResult;
+  rawPinpoint: string;
+  nonce: number;
+}
+
 export interface MatterDocument {
   id: string;
   matterId: string;
@@ -238,6 +285,7 @@ export interface MatterDocument {
   pageCount: number;
   summary: string;
   content: string;
+  pages?: DocumentPageAnchor[];
   createdAt: string;
   updatedAt: string;
 }
@@ -684,6 +732,7 @@ export interface ParsedDocxPreview {
   content: string;
   pageCount: number;
   summary: string;
+  pages?: ParsedDocumentPage[];
   trackedChanges?: DocxTrackedChange[];
   comments?: DocxComment[];
   stats: {

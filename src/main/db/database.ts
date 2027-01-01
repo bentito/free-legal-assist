@@ -13,6 +13,7 @@ import {
   ClaudeIdleCompactionMode,
   CustomLegalMcpServer,
   DocumentCategory,
+  DocumentPageAnchor,
   DocumentVersion,
   LegalMessage,
   LLMProviderId,
@@ -20,6 +21,7 @@ import {
   MatterConfidentialEntity,
   MatterDocument,
   MatterIssue,
+  ParsedDocumentPage,
   PracticeAreaId,
   PractitionerProfile,
   PractitionerProfileId,
@@ -34,6 +36,11 @@ import {
   UpdateMatterPayload,
 } from '../../shared/types';
 import { CliAgentDriverManager } from '../agent/providers/CliAgentDriverManager';
+import {
+  deriveDocumentPagesFromContent,
+  formatBatesForPage,
+  parseBatesRange,
+} from '../../shared/sourceVerification';
 import {
   DEFAULT_ADVERSARIAL_CONFIG,
   DEFAULT_PRACTITIONER_PROFILES,
@@ -261,6 +268,20 @@ export class LegalDatabase {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS document_pages (
+        id TEXT PRIMARY KEY,
+        document_id TEXT NOT NULL,
+        page_number INTEGER NOT NULL,
+        bates_label TEXT,
+        section_title TEXT,
+        paragraph_start INTEGER NOT NULL DEFAULT 1,
+        paragraph_end INTEGER,
+        text TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_document_pages_doc_page
+        ON document_pages (document_id, page_number);
 
       CREATE TABLE IF NOT EXISTS document_versions (
         id TEXT PRIMARY KEY,
@@ -540,6 +561,47 @@ export class LegalDatabase {
     const advConfig = this.getKeyValue<AdversarialConfig>('adversarial_config');
     if (!advConfig) {
       this.setKeyValue('adversarial_config', DEFAULT_ADVERSARIAL_CONFIG, false);
+    }
+
+    // Backward-compatible migration: backfill document_pages for any existing documents without page anchors
+    this.backfillMissingDocumentPages();
+  }
+
+  private backfillMissingDocumentPages(): void {
+    try {
+      const stmt = this.db.prepare(`
+        SELECT d.id, d.bates_range, d.page_count, d.content
+        FROM documents d
+        WHERE NOT EXISTS (
+          SELECT 1 FROM document_pages p WHERE p.document_id = d.id
+        )
+      `);
+      const missing: Array<{
+        id: string;
+        batesRange: string;
+        pageCount: number;
+        content: string;
+      }> = [];
+      while (stmt.step()) {
+        const r = stmt.getAsObject() as Record<string, unknown>;
+        missing.push({
+          id: String(r.id),
+          batesRange: String(r.bates_range || ''),
+          pageCount: Number(r.page_count || 1),
+          content: String(r.content || ''),
+        });
+      }
+      stmt.free();
+
+      for (const item of missing) {
+        const derived = deriveDocumentPagesFromContent(item.content, {
+          batesRange: item.batesRange,
+          pageCount: item.pageCount,
+        });
+        this.replaceDocumentPages(item.id, derived, item.batesRange, false);
+      }
+    } catch (err) {
+      console.error('Failed backfilling document_pages table:', err);
     }
   }
 
@@ -828,6 +890,10 @@ export class LegalDatabase {
     this.db.run('DELETE FROM messages WHERE matter_id = ?', [matterId]);
     this.db.run('DELETE FROM matter_issues WHERE matter_id = ?', [matterId]);
     this.db.run('DELETE FROM document_versions WHERE matter_id = ?', [matterId]);
+    this.db.run(
+      'DELETE FROM document_pages WHERE document_id IN (SELECT id FROM documents WHERE matter_id = ?)',
+      [matterId]
+    );
     this.db.run('DELETE FROM documents WHERE matter_id = ?', [matterId]);
     this.db.run('DELETE FROM chronology_facts WHERE matter_id = ?', [matterId]);
     this.db.run('DELETE FROM routing_debug_logs WHERE matter_id = ?', [matterId]);
@@ -913,8 +979,131 @@ export class LegalDatabase {
     return { activeMatterId: nonSample?.id ?? matters[0]?.id ?? sampleMatterId };
   }
 
-  // --- Documents & Versions ---
+  // --- Documents, Page Anchors & Versions ---
+  listDocumentPages(documentId: string): DocumentPageAnchor[] {
+    const stmt = this.db.prepare(
+      'SELECT * FROM document_pages WHERE document_id = ? ORDER BY page_number ASC'
+    );
+    stmt.bind([documentId]);
+    const pages: DocumentPageAnchor[] = [];
+    while (stmt.step()) {
+      const r = stmt.getAsObject() as Record<string, unknown>;
+      pages.push({
+        id: String(r.id),
+        documentId: String(r.document_id),
+        pageNumber: Number(r.page_number),
+        batesLabel: r.bates_label ? String(r.bates_label) : undefined,
+        sectionTitle: r.section_title ? String(r.section_title) : undefined,
+        paragraphStart: Number(r.paragraph_start ?? 1),
+        paragraphEnd:
+          r.paragraph_end !== null && r.paragraph_end !== undefined
+            ? Number(r.paragraph_end)
+            : undefined,
+        text: String(r.text ?? ''),
+      });
+    }
+    stmt.free();
+    return pages;
+  }
+
+  private listDocumentPagesForMatter(
+    matterId: string
+  ): Map<string, DocumentPageAnchor[]> {
+    const map = new Map<string, DocumentPageAnchor[]>();
+    const stmt = this.db.prepare(`
+      SELECT p.*
+      FROM document_pages p
+      INNER JOIN documents d ON d.id = p.document_id
+      WHERE d.matter_id = ?
+      ORDER BY p.document_id ASC, p.page_number ASC
+    `);
+    stmt.bind([matterId]);
+    while (stmt.step()) {
+      const r = stmt.getAsObject() as Record<string, unknown>;
+      const docId = String(r.document_id);
+      const anchor: DocumentPageAnchor = {
+        id: String(r.id),
+        documentId: docId,
+        pageNumber: Number(r.page_number),
+        batesLabel: r.bates_label ? String(r.bates_label) : undefined,
+        sectionTitle: r.section_title ? String(r.section_title) : undefined,
+        paragraphStart: Number(r.paragraph_start ?? 1),
+        paragraphEnd:
+          r.paragraph_end !== null && r.paragraph_end !== undefined
+            ? Number(r.paragraph_end)
+            : undefined,
+        text: String(r.text ?? ''),
+      };
+      const existing = map.get(docId);
+      if (existing) {
+        existing.push(anchor);
+      } else {
+        map.set(docId, [anchor]);
+      }
+    }
+    stmt.free();
+    return map;
+  }
+
+  replaceDocumentPages(
+    documentId: string,
+    pages: Array<ParsedDocumentPage | DocumentPageAnchor>,
+    batesRange?: string,
+    flush = true
+  ): DocumentPageAnchor[] {
+    this.db.run('DELETE FROM document_pages WHERE document_id = ?', [documentId]);
+    const parsedRange = parseBatesRange(batesRange);
+    const saved: DocumentPageAnchor[] = [];
+    const usedIds = new Set<string>();
+
+    for (let i = 0; i < pages.length; i++) {
+      const p = pages[i];
+      const pageNum = Math.max(1, Number(p.pageNumber) || i + 1);
+      let id =
+        'id' in p && p.id ? String(p.id) : `${documentId}-p${pageNum}`;
+      if (usedIds.has(id)) {
+        id = `${documentId}-p${pageNum}-${i + 1}`;
+      }
+      usedIds.add(id);
+      const batesLabel =
+        p.batesLabel || formatBatesForPage(parsedRange, pageNum) || undefined;
+      const anchor: DocumentPageAnchor = {
+        id,
+        documentId,
+        pageNumber: pageNum,
+        batesLabel,
+        sectionTitle: p.sectionTitle || undefined,
+        paragraphStart: Math.max(1, Number(p.paragraphStart) || 1),
+        paragraphEnd:
+          p.paragraphEnd !== undefined
+            ? Math.max(1, Number(p.paragraphEnd))
+            : Math.max(1, Number(p.paragraphStart) || 1),
+        text: p.text ?? '',
+      };
+
+      this.db.run(
+        `INSERT OR REPLACE INTO document_pages (id, document_id, page_number, bates_label, section_title, paragraph_start, paragraph_end, text)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          anchor.id,
+          anchor.documentId,
+          anchor.pageNumber,
+          anchor.batesLabel ?? null,
+          anchor.sectionTitle ?? null,
+          anchor.paragraphStart,
+          anchor.paragraphEnd ?? null,
+          anchor.text,
+        ]
+      );
+      saved.push(anchor);
+    }
+
+    if (flush) this.persist();
+    return saved;
+  }
+
   listDocuments(matterId: string): MatterDocument[] {
+    const pagesByDocId = this.listDocumentPagesForMatter(matterId);
     const stmt = this.db.prepare(
       'SELECT * FROM documents WHERE matter_id = ? ORDER BY file_name ASC'
     );
@@ -922,16 +1111,35 @@ export class LegalDatabase {
     const docs: MatterDocument[] = [];
     while (stmt.step()) {
       const r = stmt.getAsObject() as Record<string, unknown>;
+      const id = String(r.id);
+      const content = String(r.content);
+      const batesRange = String(r.bates_range);
+      const pageCount = Number(r.page_count);
+      const pages =
+        pagesByDocId.get(id) ??
+        deriveDocumentPagesFromContent(content, { batesRange, pageCount }).map(
+          (p) => ({
+            id: `${id}-p${p.pageNumber}`,
+            documentId: id,
+            pageNumber: p.pageNumber,
+            batesLabel: p.batesLabel,
+            sectionTitle: p.sectionTitle,
+            paragraphStart: p.paragraphStart,
+            paragraphEnd: p.paragraphEnd,
+            text: p.text,
+          })
+        );
       docs.push({
-        id: String(r.id),
+        id,
         matterId: String(r.matter_id),
         title: String(r.title),
         fileName: String(r.file_name),
         category: r.category as MatterDocument['category'],
-        batesRange: String(r.bates_range),
-        pageCount: Number(r.page_count),
+        batesRange,
+        pageCount,
         summary: String(r.summary),
-        content: String(r.content),
+        content,
+        pages,
         createdAt: String(r.created_at),
         updatedAt: String(r.updated_at),
       });
@@ -941,6 +1149,19 @@ export class LegalDatabase {
   }
 
   insertDocument(doc: MatterDocument, flush = true): MatterDocument {
+    const pagesToStore: Array<ParsedDocumentPage | DocumentPageAnchor> =
+      doc.pages && doc.pages.length > 0
+        ? doc.pages
+        : deriveDocumentPagesFromContent(doc.content, {
+            batesRange: doc.batesRange,
+            pageCount: doc.pageCount,
+          });
+    const effectivePageCount = Math.max(
+      1,
+      doc.pageCount || 1,
+      pagesToStore.length
+    );
+
     this.db.run(
       `INSERT OR REPLACE INTO documents (id, matter_id, title, file_name, category, bates_range, page_count, summary, content, created_at, updated_at)` +
         ` VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -951,15 +1172,25 @@ export class LegalDatabase {
         doc.fileName,
         doc.category,
         doc.batesRange,
-        doc.pageCount,
+        effectivePageCount,
         doc.summary,
         doc.content,
         doc.createdAt,
         doc.updatedAt,
       ]
     );
+    const savedPages = this.replaceDocumentPages(
+      doc.id,
+      pagesToStore,
+      doc.batesRange,
+      false
+    );
     if (flush) this.persist();
-    return doc;
+    return {
+      ...doc,
+      pageCount: effectivePageCount,
+      pages: savedPages,
+    };
   }
 
   updateDocument(
@@ -970,6 +1201,7 @@ export class LegalDatabase {
       category?: DocumentCategory;
       batesRange?: string;
       summary?: string;
+      pages?: ParsedDocumentPage[];
     },
     flush = true
   ): MatterDocument | null {
@@ -983,16 +1215,72 @@ export class LegalDatabase {
     stmt.free();
 
     const newContent = payload.content !== undefined ? payload.content : String(r.content);
+    const oldBatesRange = String(r.bates_range || '');
+    const newBatesRange =
+      payload.batesRange !== undefined ? payload.batesRange.trim() : oldBatesRange;
+    const oldParsedRange = parseBatesRange(oldBatesRange);
+    const newParsedRange = parseBatesRange(newBatesRange);
+
+    let derivedPages: Array<ParsedDocumentPage | DocumentPageAnchor>;
+    if (payload.pages) {
+      derivedPages = payload.pages;
+    } else if (payload.content === undefined) {
+      // Preserve real PDF/DOCX page boundaries when only metadata (title, category, batesRange, summary) changed
+      const existingPages = this.listDocumentPages(docId);
+      if (existingPages.length > 0) {
+        derivedPages =
+          payload.batesRange !== undefined
+            ? existingPages.map((p) => {
+                const oldDerivedLabel = formatBatesForPage(oldParsedRange, p.pageNumber);
+                const newDerivedLabel = formatBatesForPage(newParsedRange, p.pageNumber);
+                // Replace label if it was absent or came from the old batesRange; keep distinct embedded Bates stamps
+                const shouldUpdateLabel =
+                  !p.batesLabel ||
+                  (oldDerivedLabel !== undefined &&
+                    p.batesLabel.toUpperCase() === oldDerivedLabel.toUpperCase());
+                return {
+                  ...p,
+                  batesLabel: shouldUpdateLabel
+                    ? newDerivedLabel ?? p.batesLabel
+                    : p.batesLabel,
+                };
+              })
+            : existingPages;
+      } else {
+        derivedPages = deriveDocumentPagesFromContent(newContent, {
+          batesRange: newBatesRange,
+        });
+      }
+    } else {
+      derivedPages = deriveDocumentPagesFromContent(newContent, {
+        batesRange: newBatesRange,
+      });
+    }
+
     const updated: MatterDocument = {
       id: String(r.id),
       matterId: String(r.matter_id),
       title: payload.title !== undefined ? payload.title.trim() : String(r.title),
       fileName: String(r.file_name),
       category: (payload.category || r.category) as DocumentCategory,
-      batesRange: payload.batesRange !== undefined ? payload.batesRange.trim() : String(r.bates_range),
-      pageCount: Math.max(1, Math.ceil(newContent.length / 1800)),
+      batesRange: newBatesRange,
+      pageCount: Math.max(
+        1,
+        derivedPages.length,
+        payload.content === undefined ? Number(r.page_count || 1) : 1
+      ),
       summary: payload.summary !== undefined ? payload.summary.trim() : String(r.summary),
       content: newContent,
+      pages: derivedPages.map((p) => ({
+        id: 'id' in p && p.id ? p.id : `${docId}-p${p.pageNumber}`,
+        documentId: docId,
+        pageNumber: p.pageNumber,
+        batesLabel: p.batesLabel,
+        sectionTitle: p.sectionTitle,
+        paragraphStart: p.paragraphStart,
+        paragraphEnd: p.paragraphEnd,
+        text: p.text,
+      })),
       createdAt: String(r.created_at),
       updatedAt: new Date().toISOString(),
     };

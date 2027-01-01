@@ -32,6 +32,7 @@ import {
   MatterConfidentialEntity,
   MatterDocument,
   MatterIssue,
+  ParsedDocumentPage,
   ParsedDocxPreview,
   PracticeAreaId,
   PractitionerProfileId,
@@ -751,19 +752,37 @@ function registerIpcHandlers(): void {
         batesRange: string;
         summary: string;
         content: string;
+        pageCount?: number;
+        pages?: ParsedDocumentPage[];
       }
     ) => {
       const now = new Date().toISOString();
+      const docId = `doc-${Date.now()}`;
       const doc: MatterDocument = {
-        id: `doc-${Date.now()}`,
+        id: docId,
         matterId: payload.matterId,
         title: payload.title,
         fileName: payload.fileName,
         category: payload.category,
         batesRange: payload.batesRange || 'DOC-0001',
-        pageCount: Math.max(1, Math.ceil(payload.content.length / 1800)),
+        pageCount:
+          payload.pageCount && payload.pageCount > 0
+            ? payload.pageCount
+            : payload.pages && payload.pages.length > 0
+            ? payload.pages.length
+            : 0,
         summary: payload.summary,
         content: payload.content,
+        pages: payload.pages?.map((p) => ({
+          id: `${docId}-p${p.pageNumber}`,
+          documentId: docId,
+          pageNumber: p.pageNumber,
+          batesLabel: p.batesLabel,
+          sectionTitle: p.sectionTitle,
+          paragraphStart: p.paragraphStart,
+          paragraphEnd: p.paragraphEnd,
+          text: p.text,
+        })),
         createdAt: now,
         updatedAt: now,
       };

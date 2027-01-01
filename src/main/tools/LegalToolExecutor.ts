@@ -73,25 +73,117 @@ export class LegalToolExecutor {
               : docs;
           resultSummary = `Found ${matched.length} relevant document(s) in matter corpus matching "${query || 'all'}".`;
           rawOutput = matched
-            .map(
-              (d) =>
-                `### DOCUMENT: ${d.title} (${d.fileName})\nBates Range: ${d.batesRange}\nContent Excerpt:\n${d.content}`
-            )
+            .map((d) => {
+              const pageList = d.pages && d.pages.length > 0 ? d.pages : [];
+              const formattedBody =
+                pageList.length > 0
+                  ? pageList
+                      .map((p) => {
+                        const headerBits = [
+                          `Page ${p.pageNumber}`,
+                          p.batesLabel ? `Bates: ${p.batesLabel}` : null,
+                          p.sectionTitle ? `Section: ${p.sectionTitle}` : null,
+                          `¶¶ ${p.paragraphStart}${p.paragraphEnd && p.paragraphEnd !== p.paragraphStart ? `–${p.paragraphEnd}` : ''}`,
+                        ]
+                          .filter(Boolean)
+                          .join(' | ');
+                        return `[${headerBits}]\n${p.text}`;
+                      })
+                      .join('\n\n')
+                  : d.content;
+              return `### DOCUMENT: ${d.title} (${d.fileName})\nBates Range: ${d.batesRange} | Pages: ${d.pageCount}\nContent Excerpt:\n${formattedBody}`;
+            })
             .join('\n\n---\n\n');
           break;
         }
 
         case 'read_document_pages': {
           const docId = String(args.documentId || '');
+          const pageStart =
+            typeof args.pageStart === 'number'
+              ? args.pageStart
+              : typeof args.pageNumber === 'number'
+              ? args.pageNumber
+              : undefined;
+          const pageEnd =
+            typeof args.pageEnd === 'number'
+              ? args.pageEnd
+              : typeof args.pageNumber === 'number'
+              ? args.pageNumber
+              : undefined;
+          const batesFilter = args.batesLabel
+            ? String(args.batesLabel).trim().toUpperCase()
+            : undefined;
           const docs = this.db.listDocuments(matterId);
           const target =
-            docs.find((d) => d.id === docId || d.fileName.includes(docId)) ?? docs[0];
+            docs.find(
+              (d) =>
+                d.id === docId ||
+                d.fileName.includes(docId) ||
+                (docId && d.batesRange.toUpperCase().includes(docId.toUpperCase()))
+            ) ?? docs[0];
           if (!target) {
             resultSummary = 'No matching document found in matter workspace.';
             rawOutput = 'Document list is empty.';
           } else {
-            resultSummary = `Read full text & Bates pinpoints from ${target.title} (${target.batesRange}).`;
-            rawOutput = `DOCUMENT: ${target.title}\nFILE: ${target.fileName}\nBATES: ${target.batesRange}\n\n${target.content}`;
+            const allPages = this.db.listDocumentPages(target.id);
+            const hasExplicitFilter =
+              pageStart !== undefined ||
+              pageEnd !== undefined ||
+              Boolean(batesFilter);
+            const filteredPages = allPages.filter((p) => {
+              if (batesFilter && p.batesLabel?.toUpperCase() !== batesFilter) {
+                return false;
+              }
+              if (pageStart !== undefined && p.pageNumber < pageStart) {
+                return false;
+              }
+              if (pageEnd !== undefined && p.pageNumber > pageEnd) {
+                return false;
+              }
+              return true;
+            });
+
+            if (hasExplicitFilter && filteredPages.length === 0) {
+              const requestedDesc = [
+                batesFilter ? `batesLabel=${batesFilter}` : null,
+                pageStart !== undefined && pageEnd !== undefined && pageStart === pageEnd
+                  ? `page=${pageStart}`
+                  : pageStart !== undefined || pageEnd !== undefined
+                  ? `pages=${pageStart ?? 1}-${pageEnd ?? target.pageCount}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(', ');
+              const availableSummary = allPages
+                .map(
+                  (p) =>
+                    `p. ${p.pageNumber}${p.batesLabel ? ` (${p.batesLabel})` : ''}`
+                )
+                .join(', ');
+              resultSummary = `No indexed page matched filter (${requestedDesc}) in ${target.title}.`;
+              rawOutput = `DOCUMENT: ${target.title}\nFILE: ${target.fileName}\nBATES: ${target.batesRange}\nTOTAL PAGES: ${target.pageCount}\nFILTER NOT FOUND: Requested ${requestedDesc}, which is not indexed in this document.\nAVAILABLE INDEXED PAGES: ${availableSummary || 'none'}`;
+            } else {
+              const pagesToShow = hasExplicitFilter ? filteredPages : allPages;
+              const formattedPages =
+                pagesToShow.length > 0
+                  ? pagesToShow
+                      .map((p) => {
+                        const headerBits = [
+                          `Page ${p.pageNumber} of ${target.pageCount}`,
+                          p.batesLabel ? `Bates: ${p.batesLabel}` : null,
+                          p.sectionTitle ? `Section: ${p.sectionTitle}` : null,
+                          `¶¶ ${p.paragraphStart}${p.paragraphEnd && p.paragraphEnd !== p.paragraphStart ? `–${p.paragraphEnd}` : ''}`,
+                        ]
+                          .filter(Boolean)
+                          .join(' | ');
+                        return `--- [${headerBits}] ---\n${p.text}`;
+                      })
+                      .join('\n\n')
+                  : target.content;
+              resultSummary = `Read ${pagesToShow.length > 0 ? `${pagesToShow.length} indexed page(s)` : 'full text'} & Bates pinpoints from ${target.title} (${target.batesRange}).`;
+              rawOutput = `DOCUMENT: ${target.title}\nFILE: ${target.fileName}\nBATES: ${target.batesRange}\nTOTAL PAGES: ${target.pageCount}\n\n${formattedPages}`;
+            }
           }
           break;
         }
@@ -145,10 +237,8 @@ export class LegalToolExecutor {
             };
 
             this.db.insertDocumentVersion(newVer);
-            this.db.insertDocument({
-              ...workProductDoc,
+            this.db.updateDocument(workProductDoc.id, {
               content: newContentStr,
-              updatedAt: new Date().toISOString(),
             });
 
             resultSummary = `Generated Redline Version v${nextVersionNum} for "${workProductDoc.title}".`;

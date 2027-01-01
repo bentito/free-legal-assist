@@ -17,6 +17,7 @@ import {
   FolderSyncResult,
   LLMProviderId,
   MatterConfidentialEntity,
+  ParsedDocumentPage,
   ParsedDocxPreview,
   PracticeAreaId,
   PractitionerProfileId,
@@ -208,6 +209,8 @@ export interface LexHarnessBridge {
     batesRange: string;
     summary: string;
     content: string;
+    pageCount?: number;
+    pages?: ParsedDocumentPage[];
   }): Promise<AppBootstrapState>;
   parseDocxBuffer(payload: {
     fileName: string;
